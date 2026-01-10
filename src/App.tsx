@@ -29,22 +29,27 @@ import './App.css';
 
 type UserRole = 'admin' | 'parent' | 'player';
 
+// 1. TEAMS collection
+interface Team {
+  id: string;
+  name: string;
+  sport: string;
+  createdAt: Date;
+  createdBy: string; // admin who created the team
+}
+
+// 2. USERS collection (already exists, but simplified)
 interface User {
   uid: string;
   email: string;
   displayName: string;
   role: UserRole;
-  teamId: string;
+  teamId: string; // references team
   createdAt: Date;
-}
-
-interface Player {
-  id: string;
-  name: string;
-  number?: string;
+  // Player-specific fields (only if role is 'player')
+  jerseyNumber?: string;
   position?: string;
-  parentIds: string[];
-  teamId: string;
+  parentIds?: string[]; // array of user UIDs who are parents
 }
 
 interface Event {
@@ -109,11 +114,19 @@ const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => 
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [loading, setLoading] = useState(true);
 
-  const signup = async (email: string, password: string, displayName: string, role: UserRole, teamId: string) => {
+  const signup = async (
+    email: string, 
+    password: string, 
+    displayName: string, 
+    role: UserRole, 
+    teamId: string,
+    jerseyNumber?: string,
+    position?: string
+  ) => {
     const userCredential = await createUserWithEmailAndPassword(auth, email, password);
     const user = userCredential.user;
-
-    const userData: User = {
+  
+    const userData: any = {
       uid: user.uid,
       email: email,
       displayName: displayName,
@@ -121,7 +134,14 @@ const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => 
       teamId: teamId,
       createdAt: new Date()
     };
-
+  
+    // Add player-specific fields if role is player
+    if (role === 'player') {
+      userData.jerseyNumber = jerseyNumber || '';
+      userData.position = position || '';
+      userData.parentIds = [];
+    }
+  
     await setDoc(doc(db, 'users', user.uid), userData);
   };
 
@@ -177,6 +197,8 @@ const Login: React.FC = () => {
   const [displayName, setDisplayName] = useState('');
   const [role, setRole] = useState<UserRole>('player');
   const [teamId, setTeamId] = useState('');
+  const [jerseyNumber, setJerseyNumber] = useState('');
+  const [position, setPosition] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -238,6 +260,32 @@ const Login: React.FC = () => {
                   <option value="admin">Coach/Admin</option>
                 </select>
               </div>
+
+              {role === 'player' && (
+                <>
+                  <div className="form-group">
+                    <label htmlFor="jerseyNumber">Jersey Number (Optional)</label>
+                    <input
+                      id="jerseyNumber"
+                      type="text"
+                      value={jerseyNumber}
+                      onChange={(e) => setJerseyNumber(e.target.value)}
+                      placeholder="##"
+                    />
+                  </div>
+
+                  <div className="form-group">
+                    <label htmlFor="position">Position (Optional)</label>
+                    <input
+                      id="position"
+                      type="text"
+                      value={position}
+                      onChange={(e) => setPosition(e.target.value)}
+                      placeholder="e.g. Forward, Guard"
+                    />
+                  </div>
+                </>
+              )}
 
               <div className="form-group">
                 <label htmlFor="teamId">Team ID</label>
@@ -352,46 +400,168 @@ const Navigation: React.FC<NavigationProps> = ({ currentPage, onNavigate }) => {
 const Home: React.FC = () => {
   const { currentUser } = useAuth();
   const [upcomingEvents, setUpcomingEvents] = useState<Event[]>([]);
+  const [allAvailabilities, setAllAvailabilities] = useState<Availability[]>([]);
+  const [teamUsers, setTeamUsers] = useState<{ [uid: string]: User }>({});
+  const [selectedEvent, setSelectedEvent] = useState<Event | null>(null);
+  const [showEventDetail, setShowEventDetail] = useState(false);
+  const [isEditingEvent, setIsEditingEvent] = useState(false);
   const [loading, setLoading] = useState(true);
 
+  const [editEvent, setEditEvent] = useState({
+    title: '',
+    type: 'practice' as 'game' | 'practice' | 'other',
+    date: '',
+    time: '',
+    location: '',
+    description: ''
+  });
+
   useEffect(() => {
-    const fetchUpcomingEvents = async () => {
-      if (!currentUser) return;
+    fetchUpcomingEvents();
+    fetchTeamUsers();
+  }, [currentUser]);
 
-      try {
-        const eventsRef = collection(db, 'events');
-        const q = query(
-          eventsRef,
-          where('teamId', '==', currentUser.teamId),
-          where('date', '>=', Timestamp.now()),
-          orderBy('date', 'asc'),
-          limit(5)
-        );
+  const fetchTeamUsers = async () => {
+    if (!currentUser) return;
 
-        const snapshot = await getDocs(q);
-        const events = snapshot.docs.map(doc => ({
+    try {
+      const usersRef = collection(db, 'users');
+      const q = query(
+        usersRef,
+        where('teamId', '==', currentUser.teamId)
+      );
+
+      const snapshot = await getDocs(q);
+      const usersMap: { [uid: string]: User } = {};
+      snapshot.docs.forEach(doc => {
+        usersMap[doc.id] = doc.data() as User;
+      });
+
+      setTeamUsers(usersMap);
+    } catch (error) {
+      console.error('Error fetching team users:', error);
+    }
+  };
+
+  const fetchUpcomingEvents = async () => {
+    if (!currentUser) return;
+
+    try {
+      const eventsRef = collection(db, 'events');
+      const q = query(
+        eventsRef,
+        where('teamId', '==', currentUser.teamId),
+        where('date', '>=', Timestamp.now()),
+        orderBy('date', 'asc'),
+        limit(5)
+      );
+
+      const snapshot = await getDocs(q);
+      const events = snapshot.docs.map(doc => ({
+        id: doc.id,
+        ...doc.data(),
+        date: doc.data().date.toDate(),
+        endDate: doc.data().endDate?.toDate()
+      })) as Event[];
+
+      setUpcomingEvents(events);
+
+      // Fetch all availabilities for admin view
+      if (currentUser.role === 'admin') {
+        const availRef = collection(db, 'availabilities');
+        const allAvailSnapshot = await getDocs(availRef);
+        const allAvailList = allAvailSnapshot.docs.map(doc => ({
           id: doc.id,
           ...doc.data(),
-          date: doc.data().date.toDate(),
-          endDate: doc.data().endDate?.toDate()
-        })) as Event[];
-
-        setUpcomingEvents(events);
-      } catch (error) {
-        console.error('Error fetching events:', error);
-      } finally {
-        setLoading(false);
+          updatedAt: doc.data().updatedAt.toDate()
+        })) as Availability[];
+        setAllAvailabilities(allAvailList);
       }
-    };
+    } catch (error) {
+      console.error('Error fetching events:', error);
+    } finally {
+      setLoading(false);
+    }
+  };
 
-    fetchUpcomingEvents();
-  }, [currentUser]);
+  const handleEventClick = (event: Event) => {
+    if (currentUser?.role === 'admin') {
+      setSelectedEvent(event);
+      setShowEventDetail(true);
+      setIsEditingEvent(false);
+      
+      // Prepare edit form with current event data
+      const eventDate = new Date(event.date);
+      setEditEvent({
+        title: event.title,
+        type: event.type,
+        date: eventDate.toISOString().split('T')[0],
+        time: eventDate.toTimeString().slice(0, 5),
+        location: event.location,
+        description: event.description || ''
+      });
+    }
+  };
+
+  const handleUpdateEvent = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!currentUser || !selectedEvent) return;
+
+    try {
+      const dateTime = new Date(`${editEvent.date}T${editEvent.time}`);
+      
+      await updateDoc(doc(db, 'events', selectedEvent.id), {
+        title: editEvent.title,
+        type: editEvent.type,
+        date: Timestamp.fromDate(dateTime),
+        location: editEvent.location,
+        description: editEvent.description
+      });
+
+      setIsEditingEvent(false);
+      fetchUpcomingEvents();
+      
+      // Update selected event
+      const updatedEvent = {
+        ...selectedEvent,
+        title: editEvent.title,
+        type: editEvent.type,
+        date: dateTime,
+        location: editEvent.location,
+        description: editEvent.description
+      };
+      setSelectedEvent(updatedEvent);
+    } catch (error) {
+      console.error('Error updating event:', error);
+    }
+  };
+
+  const getEventAvailabilities = (eventId: string) => {
+    const eventAvails = allAvailabilities.filter(a => a.eventId === eventId);
+    
+    const available = eventAvails.filter(a => a.status === 'available');
+    const maybe = eventAvails.filter(a => a.status === 'maybe');
+    const unavailable = eventAvails.filter(a => a.status === 'unavailable');
+    
+    return { available, maybe, unavailable, total: eventAvails.length };
+  };
 
   const formatDate = (date: Date) => {
     return new Intl.DateTimeFormat('en-US', {
       weekday: 'short',
       month: 'short',
       day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit'
+    }).format(date);
+  };
+
+  const formatDateLong = (date: Date) => {
+    return new Intl.DateTimeFormat('en-US', {
+      weekday: 'long',
+      month: 'long',
+      day: 'numeric',
+      year: 'numeric',
       hour: 'numeric',
       minute: '2-digit'
     }).format(date);
@@ -404,6 +574,8 @@ const Home: React.FC = () => {
       default: return 'event-other';
     }
   };
+
+  const isAdmin = currentUser?.role === 'admin';
 
   return (
     <div className="home-container">
@@ -428,7 +600,11 @@ const Home: React.FC = () => {
         ) : (
           <div className="events-list">
             {upcomingEvents.map(event => (
-              <div key={event.id} className={`event-card ${getEventTypeColor(event.type)}`}>
+              <div 
+                key={event.id} 
+                className={`event-card ${getEventTypeColor(event.type)} ${isAdmin ? 'clickable' : ''}`}
+                onClick={() => isAdmin && handleEventClick(event)}
+              >
                 <div className="event-type-badge">{event.type}</div>
                 <h3 className="event-title">{event.title}</h3>
                 <div className="event-details">
@@ -467,6 +643,213 @@ const Home: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* Event Detail Modal */}
+      {showEventDetail && selectedEvent && (
+        <div className="modal-overlay" onClick={() => setShowEventDetail(false)}>
+          <div className="modal-content event-detail-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2>{selectedEvent.title}</h2>
+              <button className="modal-close" onClick={() => setShowEventDetail(false)}>✕</button>
+            </div>
+
+            <div className="modal-body">
+              {!isEditingEvent ? (
+                <>
+                  <div className="event-detail-section">
+                    <h3>Event Details</h3>
+                    <div className="detail-grid">
+                      <div className="detail-item">
+                        <span className="detail-label">Type</span>
+                        <span className={`event-type-tag ${selectedEvent.type}`}>{selectedEvent.type}</span>
+                      </div>
+                      <div className="detail-item">
+                        <span className="detail-label">Date & Time</span>
+                        <span className="detail-value">🕐 {formatDateLong(selectedEvent.date)}</span>
+                      </div>
+                      <div className="detail-item">
+                        <span className="detail-label">Location</span>
+                        <span className="detail-value">📍 {selectedEvent.location}</span>
+                      </div>
+                      {selectedEvent.description && (
+                        <div className="detail-item full-width">
+                          <span className="detail-label">Description</span>
+                          <span className="detail-value">{selectedEvent.description}</span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="event-detail-section">
+                    <h3>Player Availability</h3>
+                    {(() => {
+                      const avails = getEventAvailabilities(selectedEvent.id);
+                      return (
+                        <>
+                          <div className="availability-summary">
+                            <div className="avail-stat available-stat">
+                              <span className="avail-stat-number">{avails.available.length}</span>
+                              <span className="avail-stat-label">Available</span>
+                            </div>
+                            <div className="avail-stat maybe-stat">
+                              <span className="avail-stat-number">{avails.maybe.length}</span>
+                              <span className="avail-stat-label">Maybe</span>
+                            </div>
+                            <div className="avail-stat unavailable-stat">
+                              <span className="avail-stat-number">{avails.unavailable.length}</span>
+                              <span className="avail-stat-label">Unavailable</span>
+                            </div>
+                            <div className="avail-stat total-stat">
+                              <span className="avail-stat-number">{avails.total}</span>
+                              <span className="avail-stat-label">Total Responses</span>
+                            </div>
+                          </div>
+
+                          <div className="availability-lists">
+                            {avails.available.length > 0 && (
+                              <div className="avail-list">
+                                <h4 className="avail-list-title available-title">✓ Available</h4>
+                                <ul>
+                                  {avails.available.map(a => (
+                                    <li key={a.id} className="avail-list-item">
+                                      {teamUsers[a.userId]?.displayName || 'Unknown User'}
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+
+                            {avails.maybe.length > 0 && (
+                              <div className="avail-list">
+                                <h4 className="avail-list-title maybe-title">? Maybe</h4>
+                                <ul>
+                                  {avails.maybe.map(a => (
+                                    <li key={a.id} className="avail-list-item">
+                                      {teamUsers[a.userId]?.displayName || 'Unknown User'}
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+
+                            {avails.unavailable.length > 0 && (
+                              <div className="avail-list">
+                                <h4 className="avail-list-title unavailable-title">✕ Unavailable</h4>
+                                <ul>
+                                  {avails.unavailable.map(a => (
+                                    <li key={a.id} className="avail-list-item">
+                                      {teamUsers[a.userId]?.displayName || 'Unknown User'}
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+
+                            {avails.total === 0 && (
+                              <div className="empty-state">
+                                <p>No availability responses yet</p>
+                              </div>
+                            )}
+                          </div>
+                        </>
+                      );
+                    })()}
+                  </div>
+
+                  <div className="modal-actions">
+                    <button 
+                      className="edit-event-button"
+                      onClick={() => setIsEditingEvent(true)}
+                    >
+                      ✏️ Edit Event
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <form onSubmit={handleUpdateEvent} className="edit-event-form">
+                  <div className="form-row">
+                    <div className="form-group">
+                      <label>Event Title</label>
+                      <input
+                        type="text"
+                        value={editEvent.title}
+                        onChange={(e) => setEditEvent({ ...editEvent, title: e.target.value })}
+                        required
+                      />
+                    </div>
+
+                    <div className="form-group">
+                      <label>Type</label>
+                      <select
+                        value={editEvent.type}
+                        onChange={(e) => setEditEvent({ ...editEvent, type: e.target.value as any })}
+                      >
+                        <option value="practice">Practice</option>
+                        <option value="game">Game</option>
+                        <option value="other">Other</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="form-row">
+                    <div className="form-group">
+                      <label>Date</label>
+                      <input
+                        type="date"
+                        value={editEvent.date}
+                        onChange={(e) => setEditEvent({ ...editEvent, date: e.target.value })}
+                        required
+                      />
+                    </div>
+
+                    <div className="form-group">
+                      <label>Time</label>
+                      <input
+                        type="time"
+                        value={editEvent.time}
+                        onChange={(e) => setEditEvent({ ...editEvent, time: e.target.value })}
+                        required
+                      />
+                    </div>
+                  </div>
+
+                  <div className="form-group">
+                    <label>Location</label>
+                    <input
+                      type="text"
+                      value={editEvent.location}
+                      onChange={(e) => setEditEvent({ ...editEvent, location: e.target.value })}
+                      required
+                    />
+                  </div>
+
+                  <div className="form-group">
+                    <label>Description (Optional)</label>
+                    <textarea
+                      value={editEvent.description}
+                      onChange={(e) => setEditEvent({ ...editEvent, description: e.target.value })}
+                      rows={3}
+                    />
+                  </div>
+
+                  <div className="form-actions">
+                    <button 
+                      type="button" 
+                      onClick={() => setIsEditingEvent(false)}
+                      className="cancel-button"
+                    >
+                      Cancel
+                    </button>
+                    <button type="submit" className="submit-button">
+                      Save Changes
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
@@ -479,7 +862,12 @@ const Schedule: React.FC = () => {
   const { currentUser } = useAuth();
   const [events, setEvents] = useState<Event[]>([]);
   const [availabilities, setAvailabilities] = useState<{ [eventId: string]: Availability }>({});
+  const [allAvailabilities, setAllAvailabilities] = useState<Availability[]>([]);
+  const [teamUsers, setTeamUsers] = useState<{ [uid: string]: User }>({});
   const [showAddEvent, setShowAddEvent] = useState(false);
+  const [selectedEvent, setSelectedEvent] = useState<Event | null>(null);
+  const [showEventDetail, setShowEventDetail] = useState(false);
+  const [isEditingEvent, setIsEditingEvent] = useState(false);
   const [loading, setLoading] = useState(true);
 
   const [newEvent, setNewEvent] = useState({
@@ -491,9 +879,41 @@ const Schedule: React.FC = () => {
     description: ''
   });
 
+  const [editEvent, setEditEvent] = useState({
+    title: '',
+    type: 'practice' as 'game' | 'practice' | 'other',
+    date: '',
+    time: '',
+    location: '',
+    description: ''
+  });
+
   useEffect(() => {
     fetchEvents();
+    fetchTeamUsers();
   }, [currentUser]);
+
+  const fetchTeamUsers = async () => {
+    if (!currentUser) return;
+
+    try {
+      const usersRef = collection(db, 'users');
+      const q = query(
+        usersRef,
+        where('teamId', '==', currentUser.teamId)
+      );
+
+      const snapshot = await getDocs(q);
+      const usersMap: { [uid: string]: User } = {};
+      snapshot.docs.forEach(doc => {
+        usersMap[doc.id] = doc.data() as User;
+      });
+
+      setTeamUsers(usersMap);
+    } catch (error) {
+      console.error('Error fetching team users:', error);
+    }
+  };
 
   const fetchEvents = async () => {
     if (!currentUser) return;
@@ -516,6 +936,7 @@ const Schedule: React.FC = () => {
 
       setEvents(eventsList);
 
+      // Fetch user's own availabilities
       const availRef = collection(db, 'availabilities');
       const availQuery = query(
         availRef,
@@ -534,6 +955,18 @@ const Schedule: React.FC = () => {
       });
 
       setAvailabilities(availMap);
+
+      // Fetch all availabilities for admin view
+      if (currentUser.role === 'admin') {
+        const allAvailQuery = query(availRef);
+        const allAvailSnapshot = await getDocs(allAvailQuery);
+        const allAvailList = allAvailSnapshot.docs.map(doc => ({
+          id: doc.id,
+          ...doc.data(),
+          updatedAt: doc.data().updatedAt.toDate()
+        })) as Availability[];
+        setAllAvailabilities(allAvailList);
+      }
     } catch (error) {
       console.error('Error fetching events:', error);
     } finally {
@@ -574,6 +1007,39 @@ const Schedule: React.FC = () => {
     }
   };
 
+  const handleUpdateEvent = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!currentUser || !selectedEvent) return;
+
+    try {
+      const dateTime = new Date(`${editEvent.date}T${editEvent.time}`);
+      
+      await updateDoc(doc(db, 'events', selectedEvent.id), {
+        title: editEvent.title,
+        type: editEvent.type,
+        date: Timestamp.fromDate(dateTime),
+        location: editEvent.location,
+        description: editEvent.description
+      });
+
+      setIsEditingEvent(false);
+      fetchEvents();
+      
+      // Update selected event
+      const updatedEvent = {
+        ...selectedEvent,
+        title: editEvent.title,
+        type: editEvent.type,
+        date: dateTime,
+        location: editEvent.location,
+        description: editEvent.description
+      };
+      setSelectedEvent(updatedEvent);
+    } catch (error) {
+      console.error('Error updating event:', error);
+    }
+  };
+
   const handleAvailability = async (eventId: string, status: 'available' | 'unavailable' | 'maybe') => {
     if (!currentUser) return;
 
@@ -598,6 +1064,35 @@ const Schedule: React.FC = () => {
     } catch (error) {
       console.error('Error updating availability:', error);
     }
+  };
+
+  const handleEventClick = (event: Event) => {
+    if (currentUser?.role === 'admin') {
+      setSelectedEvent(event);
+      setShowEventDetail(true);
+      setIsEditingEvent(false);
+      
+      // Prepare edit form with current event data
+      const eventDate = new Date(event.date);
+      setEditEvent({
+        title: event.title,
+        type: event.type,
+        date: eventDate.toISOString().split('T')[0],
+        time: eventDate.toTimeString().slice(0, 5),
+        location: event.location,
+        description: event.description || ''
+      });
+    }
+  };
+
+  const getEventAvailabilities = (eventId: string) => {
+    const eventAvails = allAvailabilities.filter(a => a.eventId === eventId);
+    
+    const available = eventAvails.filter(a => a.status === 'available');
+    const maybe = eventAvails.filter(a => a.status === 'maybe');
+    const unavailable = eventAvails.filter(a => a.status === 'unavailable');
+    
+    return { available, maybe, unavailable, total: eventAvails.length };
   };
 
   const formatDate = (date: Date) => {
@@ -713,9 +1208,14 @@ const Schedule: React.FC = () => {
           {events.map(event => {
             const availability = availabilities[event.id];
             const upcoming = isUpcoming(event.date);
+            const isAdmin = currentUser?.role === 'admin';
 
             return (
-              <div key={event.id} className={`calendar-event ${event.type} ${!upcoming ? 'past' : ''}`}>
+              <div 
+                key={event.id} 
+                className={`calendar-event ${event.type} ${!upcoming ? 'past' : ''} ${isAdmin ? 'clickable' : ''}`}
+                onClick={() => isAdmin && handleEventClick(event)}
+              >
                 <div className="event-left">
                   <div className="event-date-badge">
                     <span className="date-day">{event.date.getDate()}</span>
@@ -737,25 +1237,34 @@ const Schedule: React.FC = () => {
                   )}
                 </div>
 
-                {upcoming && (
+                {upcoming && !isAdmin && (
                   <div className="event-right">
                     <span className="availability-label">Your Availability</span>
                     <div className="availability-buttons">
                       <button
                         className={`avail-btn available ${availability?.status === 'available' ? 'active' : ''}`}
-                        onClick={() => handleAvailability(event.id, 'available')}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleAvailability(event.id, 'available');
+                        }}
                       >
                         ✓ Available
                       </button>
                       <button
                         className={`avail-btn maybe ${availability?.status === 'maybe' ? 'active' : ''}`}
-                        onClick={() => handleAvailability(event.id, 'maybe')}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleAvailability(event.id, 'maybe');
+                        }}
                       >
                         ? Maybe
                       </button>
                       <button
                         className={`avail-btn unavailable ${availability?.status === 'unavailable' ? 'active' : ''}`}
-                        onClick={() => handleAvailability(event.id, 'unavailable')}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleAvailability(event.id, 'unavailable');
+                        }}
                       >
                         ✕ Unavailable
                       </button>
@@ -765,6 +1274,213 @@ const Schedule: React.FC = () => {
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* Event Detail Modal */}
+      {showEventDetail && selectedEvent && (
+        <div className="modal-overlay" onClick={() => setShowEventDetail(false)}>
+          <div className="modal-content event-detail-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2>{selectedEvent.title}</h2>
+              <button className="modal-close" onClick={() => setShowEventDetail(false)}>✕</button>
+            </div>
+
+            <div className="modal-body">
+              {!isEditingEvent ? (
+                <>
+                  <div className="event-detail-section">
+                    <h3>Event Details</h3>
+                    <div className="detail-grid">
+                      <div className="detail-item">
+                        <span className="detail-label">Type</span>
+                        <span className={`event-type-tag ${selectedEvent.type}`}>{selectedEvent.type}</span>
+                      </div>
+                      <div className="detail-item">
+                        <span className="detail-label">Date & Time</span>
+                        <span className="detail-value">🕐 {formatDate(selectedEvent.date)}</span>
+                      </div>
+                      <div className="detail-item">
+                        <span className="detail-label">Location</span>
+                        <span className="detail-value">📍 {selectedEvent.location}</span>
+                      </div>
+                      {selectedEvent.description && (
+                        <div className="detail-item full-width">
+                          <span className="detail-label">Description</span>
+                          <span className="detail-value">{selectedEvent.description}</span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="event-detail-section">
+                    <h3>Player Availability</h3>
+                    {(() => {
+                      const avails = getEventAvailabilities(selectedEvent.id);
+                      return (
+                        <>
+                          <div className="availability-summary">
+                            <div className="avail-stat available-stat">
+                              <span className="avail-stat-number">{avails.available.length}</span>
+                              <span className="avail-stat-label">Available</span>
+                            </div>
+                            <div className="avail-stat maybe-stat">
+                              <span className="avail-stat-number">{avails.maybe.length}</span>
+                              <span className="avail-stat-label">Maybe</span>
+                            </div>
+                            <div className="avail-stat unavailable-stat">
+                              <span className="avail-stat-number">{avails.unavailable.length}</span>
+                              <span className="avail-stat-label">Unavailable</span>
+                            </div>
+                            <div className="avail-stat total-stat">
+                              <span className="avail-stat-number">{avails.total}</span>
+                              <span className="avail-stat-label">Total Responses</span>
+                            </div>
+                          </div>
+
+                          <div className="availability-lists">
+                            {avails.available.length > 0 && (
+                              <div className="avail-list">
+                                <h4 className="avail-list-title available-title">✓ Available</h4>
+                                <ul>
+                                  {avails.available.map(a => (
+                                    <li key={a.id} className="avail-list-item">
+                                      {teamUsers[a.userId]?.displayName || 'Unknown User'}
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+
+                            {avails.maybe.length > 0 && (
+                              <div className="avail-list">
+                                <h4 className="avail-list-title maybe-title">? Maybe</h4>
+                                <ul>
+                                  {avails.maybe.map(a => (
+                                    <li key={a.id} className="avail-list-item">
+                                      {teamUsers[a.userId]?.displayName || 'Unknown User'}
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+
+                            {avails.unavailable.length > 0 && (
+                              <div className="avail-list">
+                                <h4 className="avail-list-title unavailable-title">✕ Unavailable</h4>
+                                <ul>
+                                  {avails.unavailable.map(a => (
+                                    <li key={a.id} className="avail-list-item">
+                                      {teamUsers[a.userId]?.displayName || 'Unknown User'}
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+
+                            {avails.total === 0 && (
+                              <div className="empty-state">
+                                <p>No availability responses yet</p>
+                              </div>
+                            )}
+                          </div>
+                        </>
+                      );
+                    })()}
+                  </div>
+
+                  <div className="modal-actions">
+                    <button 
+                      className="edit-event-button"
+                      onClick={() => setIsEditingEvent(true)}
+                    >
+                      ✏️ Edit Event
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <form onSubmit={handleUpdateEvent} className="edit-event-form">
+                  <div className="form-row">
+                    <div className="form-group">
+                      <label>Event Title</label>
+                      <input
+                        type="text"
+                        value={editEvent.title}
+                        onChange={(e) => setEditEvent({ ...editEvent, title: e.target.value })}
+                        required
+                      />
+                    </div>
+
+                    <div className="form-group">
+                      <label>Type</label>
+                      <select
+                        value={editEvent.type}
+                        onChange={(e) => setEditEvent({ ...editEvent, type: e.target.value as any })}
+                      >
+                        <option value="practice">Practice</option>
+                        <option value="game">Game</option>
+                        <option value="other">Other</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="form-row">
+                    <div className="form-group">
+                      <label>Date</label>
+                      <input
+                        type="date"
+                        value={editEvent.date}
+                        onChange={(e) => setEditEvent({ ...editEvent, date: e.target.value })}
+                        required
+                      />
+                    </div>
+
+                    <div className="form-group">
+                      <label>Time</label>
+                      <input
+                        type="time"
+                        value={editEvent.time}
+                        onChange={(e) => setEditEvent({ ...editEvent, time: e.target.value })}
+                        required
+                      />
+                    </div>
+                  </div>
+
+                  <div className="form-group">
+                    <label>Location</label>
+                    <input
+                      type="text"
+                      value={editEvent.location}
+                      onChange={(e) => setEditEvent({ ...editEvent, location: e.target.value })}
+                      required
+                    />
+                  </div>
+
+                  <div className="form-group">
+                    <label>Description (Optional)</label>
+                    <textarea
+                      value={editEvent.description}
+                      onChange={(e) => setEditEvent({ ...editEvent, description: e.target.value })}
+                      rows={3}
+                    />
+                  </div>
+
+                  <div className="form-actions">
+                    <button 
+                      type="button" 
+                      onClick={() => setIsEditingEvent(false)}
+                      className="cancel-button"
+                    >
+                      Cancel
+                    </button>
+                    <button type="submit" className="submit-button">
+                      Save Changes
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          </div>
         </div>
       )}
     </div>
@@ -777,16 +1493,8 @@ const Schedule: React.FC = () => {
 
 const Roster: React.FC = () => {
   const { currentUser } = useAuth();
-  const [players, setPlayers] = useState<Player[]>([]);
-  const [users, setUsers] = useState<{ [uid: string]: User }>({});
-  const [showAddPlayer, setShowAddPlayer] = useState(false);
+  const [users, setUsers] = useState<User[]>([]);
   const [loading, setLoading] = useState(true);
-
-  const [newPlayer, setNewPlayer] = useState({
-    name: '',
-    number: '',
-    position: ''
-  });
 
   useEffect(() => {
     fetchRoster();
@@ -796,20 +1504,6 @@ const Roster: React.FC = () => {
     if (!currentUser) return;
 
     try {
-      const playersRef = collection(db, 'players');
-      const playersQuery = query(
-        playersRef,
-        where('teamId', '==', currentUser.teamId)
-      );
-
-      const playersSnapshot = await getDocs(playersQuery);
-      const playersList = playersSnapshot.docs.map(doc => ({
-        id: doc.id,
-        ...doc.data()
-      })) as Player[];
-
-      setPlayers(playersList);
-
       const usersRef = collection(db, 'users');
       const usersQuery = query(
         usersRef,
@@ -817,12 +1511,9 @@ const Roster: React.FC = () => {
       );
 
       const usersSnapshot = await getDocs(usersQuery);
-      const usersMap: { [uid: string]: User } = {};
-      usersSnapshot.docs.forEach(doc => {
-        usersMap[doc.id] = doc.data() as User;
-      });
+      const usersList = usersSnapshot.docs.map(doc => doc.data() as User);
 
-      setUsers(usersMap);
+      setUsers(usersList);
     } catch (error) {
       console.error('Error fetching roster:', error);
     } finally {
@@ -830,89 +1521,21 @@ const Roster: React.FC = () => {
     }
   };
 
-  const handleAddPlayer = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!currentUser) return;
-
-    try {
-      await addDoc(collection(db, 'players'), {
-        name: newPlayer.name,
-        number: newPlayer.number,
-        position: newPlayer.position,
-        parentIds: [],
-        teamId: currentUser.teamId
-      });
-
-      setNewPlayer({ name: '', number: '', position: '' });
-      setShowAddPlayer(false);
-      fetchRoster();
-    } catch (error) {
-      console.error('Error adding player:', error);
-    }
-  };
-
   const groupUsersByRole = () => {
-    const admins = Object.values(users).filter(u => u.role === 'admin');
-    const parents = Object.values(users).filter(u => u.role === 'parent');
-    const playerUsers = Object.values(users).filter(u => u.role === 'player');
+    const admins = users.filter(u => u.role === 'admin');
+    const parents = users.filter(u => u.role === 'parent');
+    const players = users.filter(u => u.role === 'player');
 
-    return { admins, parents, playerUsers };
+    return { admins, parents, players };
   };
 
-  const { admins, parents } = groupUsersByRole();
+  const { admins, parents, players } = groupUsersByRole();
 
   return (
     <div className="roster-container">
       <div className="roster-header">
         <h1>Team Roster</h1>
-        {currentUser?.role === 'admin' && (
-          <button 
-            className="add-player-button"
-            onClick={() => setShowAddPlayer(!showAddPlayer)}
-          >
-            {showAddPlayer ? 'Cancel' : '+ Add Player'}
-          </button>
-        )}
       </div>
-
-      {showAddPlayer && currentUser?.role === 'admin' && (
-        <form onSubmit={handleAddPlayer} className="add-player-form">
-          <div className="form-row">
-            <div className="form-group">
-              <label>Player Name</label>
-              <input
-                type="text"
-                value={newPlayer.name}
-                onChange={(e) => setNewPlayer({ ...newPlayer, name: e.target.value })}
-                required
-                placeholder="Full name"
-              />
-            </div>
-
-            <div className="form-group">
-              <label>Jersey Number</label>
-              <input
-                type="text"
-                value={newPlayer.number}
-                onChange={(e) => setNewPlayer({ ...newPlayer, number: e.target.value })}
-                placeholder="##"
-              />
-            </div>
-
-            <div className="form-group">
-              <label>Position</label>
-              <input
-                type="text"
-                value={newPlayer.position}
-                onChange={(e) => setNewPlayer({ ...newPlayer, position: e.target.value })}
-                placeholder="e.g. Forward, Guard"
-              />
-            </div>
-          </div>
-
-          <button type="submit" className="submit-button">Add Player</button>
-        </form>
-      )}
 
       {loading ? (
         <div className="loading-state">Loading roster...</div>
@@ -922,19 +1545,26 @@ const Roster: React.FC = () => {
             <h2 className="section-title">
               <span className="section-icon">🏆</span>
               Coaches & Admins
+              <span className="count-badge">{admins.length}</span>
             </h2>
-            <div className="roster-grid">
-              {admins.map(admin => (
-                <div key={admin.uid} className="roster-card admin-card">
-                  <div className="card-avatar">{admin.displayName.charAt(0)}</div>
-                  <div className="card-info">
-                    <h3>{admin.displayName}</h3>
-                    <span className="card-role">Coach/Admin</span>
-                    <span className="card-email">{admin.email}</span>
+            {admins.length === 0 ? (
+              <div className="empty-state">
+                <p>No coaches/admins yet</p>
+              </div>
+            ) : (
+              <div className="roster-grid">
+                {admins.map(admin => (
+                  <div key={admin.uid} className="roster-card admin-card">
+                    <div className="card-avatar">{admin.displayName.charAt(0)}</div>
+                    <div className="card-info">
+                      <h3>{admin.displayName}</h3>
+                      <span className="card-role">Coach/Admin</span>
+                      <span className="card-email">{admin.email}</span>
+                    </div>
                   </div>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="roster-section">
@@ -950,18 +1580,19 @@ const Roster: React.FC = () => {
             ) : (
               <div className="roster-grid">
                 {players.map(player => (
-                  <div key={player.id} className="roster-card player-card">
+                  <div key={player.uid} className="roster-card player-card">
                     <div className="card-avatar player-avatar">
-                      {player.number || player.name.charAt(0)}
+                      {player.jerseyNumber || player.displayName.charAt(0)}
                     </div>
                     <div className="card-info">
-                      <h3>{player.name}</h3>
+                      <h3>{player.displayName}</h3>
                       {player.position && (
                         <span className="card-position">{player.position}</span>
                       )}
-                      {player.number && (
-                        <span className="card-number">#{player.number}</span>
+                      {player.jerseyNumber && (
+                        <span className="card-number">#{player.jerseyNumber}</span>
                       )}
+                      <span className="card-email">{player.email}</span>
                     </div>
                   </div>
                 ))}
@@ -1011,6 +1642,7 @@ const Messages: React.FC = () => {
   const [showCompose, setShowCompose] = useState(false);
   const [teamUsers, setTeamUsers] = useState<User[]>([]);
   const [loading, setLoading] = useState(true);
+  const [activeTab, setActiveTab] = useState<'inbox' | 'sent'>('inbox');
 
   const [newMessage, setNewMessage] = useState({
     subject: '',
@@ -1077,7 +1709,16 @@ const Messages: React.FC = () => {
 
   const handleSendMessage = async (e: FormEvent) => {
     e.preventDefault();
-    if (!currentUser || newMessage.recipientIds.length === 0) return;
+    
+    if (!currentUser) {
+      console.error('No current user');
+      return;
+    }
+    
+    if (newMessage.recipientIds.length === 0) {
+      console.error('No recipients selected');
+      return;
+    }
 
     try {
       const readStatus: { [userId: string]: boolean } = {};
@@ -1098,14 +1739,16 @@ const Messages: React.FC = () => {
 
       setNewMessage({ subject: '', content: '', recipientIds: [] });
       setShowCompose(false);
-      fetchMessages();
+      await fetchMessages();
     } catch (error) {
       console.error('Error sending message:', error);
+      alert('Failed to send message: ' + (error as Error).message);
     }
   };
 
   const handleSelectMessage = async (message: Message) => {
     setSelectedMessage(message);
+    setShowCompose(false);
 
     if (message.recipientIds.includes(currentUser!.uid) && !message.read[currentUser!.uid]) {
       try {
@@ -1161,6 +1804,15 @@ const Messages: React.FC = () => {
     return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
   };
 
+  // Filter messages based on active tab
+  const inboxMessages = messages.filter(msg => msg.recipientIds.includes(currentUser!.uid));
+  const sentMessages = messages.filter(msg => msg.senderId === currentUser!.uid);
+  
+  const displayMessages = activeTab === 'inbox' ? inboxMessages : sentMessages;
+
+  // Count unread messages
+  const unreadCount = inboxMessages.filter(msg => isUnread(msg)).length;
+
   return (
     <div className="messages-container">
       <div className="messages-sidebar">
@@ -1177,31 +1829,62 @@ const Messages: React.FC = () => {
           </button>
         </div>
 
+        <div className="messages-tabs">
+          <button 
+            className={`messages-tab ${activeTab === 'inbox' ? 'active' : ''}`}
+            onClick={() => {
+              setActiveTab('inbox');
+              setSelectedMessage(null);
+              setShowCompose(false);
+            }}
+          >
+            📥 Inbox
+            {unreadCount > 0 && (
+              <span className="unread-badge">{unreadCount}</span>
+            )}
+          </button>
+          <button 
+            className={`messages-tab ${activeTab === 'sent' ? 'active' : ''}`}
+            onClick={() => {
+              setActiveTab('sent');
+              setSelectedMessage(null);
+              setShowCompose(false);
+            }}
+          >
+            📤 Sent
+          </button>
+        </div>
+
         {loading ? (
           <div className="loading-state">Loading messages...</div>
-        ) : messages.length === 0 ? (
+        ) : displayMessages.length === 0 ? (
           <div className="empty-state">
             <span className="empty-icon">✉️</span>
-            <p>No messages yet</p>
+            <p>No {activeTab === 'inbox' ? 'received' : 'sent'} messages yet</p>
           </div>
         ) : (
           <div className="messages-list">
-            {messages.map(message => (
+            {displayMessages.map(message => (
               <div
                 key={message.id}
-                className={`message-item ${selectedMessage?.id === message.id ? 'active' : ''} ${isUnread(message) ? 'unread' : ''}`}
-                onClick={() => {
-                  handleSelectMessage(message);
-                  setShowCompose(false);
-                }}
+                className={`message-item ${selectedMessage?.id === message.id ? 'active' : ''} ${activeTab === 'inbox' && isUnread(message) ? 'unread' : ''}`}
+                onClick={() => handleSelectMessage(message)}
               >
                 <div className="message-item-header">
                   <span className="message-sender">
-                    {message.senderId === currentUser?.uid ? 'You' : message.senderName}
+                    {activeTab === 'inbox' 
+                      ? message.senderName
+                      : `To: ${message.recipientIds.length} recipient${message.recipientIds.length !== 1 ? 's' : ''}`
+                    }
                   </span>
                   <span className="message-time">{formatDate(message.createdAt)}</span>
                 </div>
-                <div className="message-subject">{message.subject}</div>
+                <div className="message-subject">
+                  {activeTab === 'inbox' && isUnread(message) && (
+                    <span className="unread-dot">●</span>
+                  )}
+                  {message.subject}
+                </div>
                 <div className="message-preview">{message.content}</div>
               </div>
             ))}
@@ -1291,7 +1974,10 @@ const Messages: React.FC = () => {
               <h2>{selectedMessage.subject}</h2>
               <div className="message-meta">
                 <span className="message-from">
-                  From: {selectedMessage.senderId === currentUser?.uid ? 'You' : selectedMessage.senderName}
+                  {activeTab === 'inbox' 
+                    ? `From: ${selectedMessage.senderName}`
+                    : `To: ${selectedMessage.recipientIds.length} recipient${selectedMessage.recipientIds.length !== 1 ? 's' : ''}`
+                  }
                 </span>
                 <span className="message-date">
                   {selectedMessage.createdAt.toLocaleString('en-US', {
@@ -1302,9 +1988,6 @@ const Messages: React.FC = () => {
                     minute: '2-digit'
                   })}
                 </span>
-              </div>
-              <div className="message-recipients">
-                To: {selectedMessage.recipientIds.length} recipient{selectedMessage.recipientIds.length !== 1 ? 's' : ''}
               </div>
             </div>
             <div className="message-body">
@@ -1327,12 +2010,33 @@ const Messages: React.FC = () => {
 // ============================================================================
 
 const AppContent: React.FC = () => {
-  const { currentUser } = useAuth();
+  const { currentUser, logout } = useAuth();
   const [currentPage, setCurrentPage] = useState('home');
 
   if (!currentUser) {
     return <Login />;
   }
+
+  const getPageTitle = () => {
+    switch (currentPage) {
+      case 'home':
+        return 'Home';
+      case 'schedule':
+        return 'Schedule';
+      case 'roster':
+        return 'Roster';
+      case 'messages':
+        return 'Messages';
+      default:
+        return 'Home';
+    }
+  };
+
+  const handleNavigate = (page: string) => {
+    setCurrentPage(page);
+    // Scroll to top when navigating
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
 
   const renderPage = () => {
     switch (currentPage) {
@@ -1351,7 +2055,15 @@ const AppContent: React.FC = () => {
 
   return (
     <div className="app-layout">
-      <Navigation currentPage={currentPage} onNavigate={setCurrentPage} />
+      <div className="mobile-header">
+        <div className="mobile-header-left">
+          <span className="mobile-header-title">{getPageTitle()}</span>
+        </div>
+        <button onClick={logout} className="mobile-logout-btn">
+          Sign Out
+        </button>
+      </div>
+      <Navigation currentPage={currentPage} onNavigate={handleNavigate} />
       <main className="app-main">
         {renderPage()}
       </main>
