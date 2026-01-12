@@ -17,34 +17,40 @@ import {
   addDoc,
   updateDoc,
   setDoc,
+  deleteDoc,
   doc,
   Timestamp
 } from 'firebase/firestore';
 import { auth, db } from './firebase';
+import DatePicker from 'react-datepicker';
+import 'react-datepicker/dist/react-datepicker.css';
 import './App.css';
-
 // ============================================================================
 // TYPES
 // ============================================================================
 
-type UserRole = 'admin' | 'parent' | 'player';
+type UserRole = 'admin' | 'coach' | 'parent' | 'player';
 
 // 1. TEAMS collection
 interface Team {
   id: string;
+  teamCode: string; // e.g., "ABC123"
   name: string;
   sport: string;
   createdAt: Date;
   createdBy: string; // admin who created the team
+  wins?: number;
+  losses?: number;
+  ties?: number;
 }
 
-// 2. USERS collection (already exists, but simplified)
+// 2. USERS collection
 interface User {
   uid: string;
   email: string;
   displayName: string;
   role: UserRole;
-  teamId: string; // references team
+  teamIds: string[]; // array of team IDs the user belongs to
   createdAt: Date;
   // Player-specific fields (only if role is 'player')
   jerseyNumber?: string;
@@ -63,6 +69,13 @@ interface Event {
   teamId: string;
   createdBy: string;
   createdAt: Date;
+  reminderSent?: boolean;  // Add this field
+  reminderSentAt?: Date;   // Add this field
+  gameResult?: 'win' | 'loss' | 'tie';
+  teamScore?: number;
+  opponentScore?: number;
+  resultReportedBy?: string;
+  resultReportedAt?: Date;
 }
 
 interface Availability {
@@ -85,7 +98,6 @@ interface Message {
   createdAt: Date;
   read: { [userId: string]: boolean };
 }
-
 // ============================================================================
 // AUTH CONTEXT
 // ============================================================================
@@ -94,9 +106,10 @@ interface AuthContextType {
   currentUser: User | null;
   firebaseUser: FirebaseUser | null;
   loading: boolean;
-  signup: (email: string, password: string, displayName: string, role: UserRole, teamId: string) => Promise<void>;
+  signup: (email: string, password: string, displayName: string, role: UserRole) => Promise<void>;
   login: (email: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
+  refreshUser: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -118,11 +131,13 @@ const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => 
     email: string, 
     password: string, 
     displayName: string, 
-    role: UserRole, 
-    teamId: string,
-    jerseyNumber?: string,
-    position?: string
+    role: UserRole
   ) => {
+    // Only allow coach, parent, player to sign up
+    if (role === 'admin') {
+      throw new Error('Admin accounts cannot be created through signup');
+    }
+
     const userCredential = await createUserWithEmailAndPassword(auth, email, password);
     const user = userCredential.user;
   
@@ -131,14 +146,12 @@ const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => 
       email: email,
       displayName: displayName,
       role: role,
-      teamId: teamId,
+      teamIds: [], // Start with no teams
       createdAt: new Date()
     };
   
     // Add player-specific fields if role is player
     if (role === 'player') {
-      userData.jerseyNumber = jerseyNumber || '';
-      userData.position = position || '';
       userData.parentIds = [];
     }
   
@@ -151,6 +164,15 @@ const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => 
 
   const logout = async () => {
     await signOut(auth);
+  };
+
+  const refreshUser = async () => {
+    if (firebaseUser) {
+      const userDoc = await getDoc(doc(db, 'users', firebaseUser.uid));
+      if (userDoc.exists()) {
+        setCurrentUser(userDoc.data() as User);
+      }
+    }
   };
 
   useEffect(() => {
@@ -176,7 +198,8 @@ const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => 
     loading,
     signup,
     login,
-    logout
+    logout,
+    refreshUser
   };
 
   return (
@@ -185,7 +208,6 @@ const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => 
     </AuthContext.Provider>
   );
 };
-
 // ============================================================================
 // LOGIN COMPONENT
 // ============================================================================
@@ -196,9 +218,6 @@ const Login: React.FC = () => {
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [role, setRole] = useState<UserRole>('player');
-  const [teamId, setTeamId] = useState('');
-  const [jerseyNumber, setJerseyNumber] = useState('');
-  const [position, setPosition] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -211,7 +230,7 @@ const Login: React.FC = () => {
 
     try {
       if (isSignup) {
-        await signup(email, password, displayName, role, teamId);
+        await signup(email, password, displayName, role);
       } else {
         await login(email, password);
       }
@@ -257,46 +276,8 @@ const Login: React.FC = () => {
                 >
                   <option value="player">Player</option>
                   <option value="parent">Parent</option>
-                  <option value="admin">Coach/Admin</option>
+                  <option value="coach">Coach</option>
                 </select>
-              </div>
-
-              {role === 'player' && (
-                <>
-                  <div className="form-group">
-                    <label htmlFor="jerseyNumber">Jersey Number (Optional)</label>
-                    <input
-                      id="jerseyNumber"
-                      type="text"
-                      value={jerseyNumber}
-                      onChange={(e) => setJerseyNumber(e.target.value)}
-                      placeholder="##"
-                    />
-                  </div>
-
-                  <div className="form-group">
-                    <label htmlFor="position">Position (Optional)</label>
-                    <input
-                      id="position"
-                      type="text"
-                      value={position}
-                      onChange={(e) => setPosition(e.target.value)}
-                      placeholder="e.g. Forward, Guard"
-                    />
-                  </div>
-                </>
-              )}
-
-              <div className="form-group">
-                <label htmlFor="teamId">Team ID</label>
-                <input
-                  id="teamId"
-                  type="text"
-                  value={teamId}
-                  onChange={(e) => setTeamId(e.target.value)}
-                  required
-                  placeholder="Enter your team ID"
-                />
               </div>
             </>
           )}
@@ -342,16 +323,770 @@ const Login: React.FC = () => {
 };
 
 // ============================================================================
+// TEAM SELECTOR COMPONENT (Landing Page with Tabs)
+// ============================================================================
+
+const TeamSelector: React.FC<{ onTeamSelect: (teamId: string) => void }> = ({ onTeamSelect }) => {
+  const { currentUser, logout, refreshUser } = useAuth();
+  const [teams, setTeams] = useState<Team[]>([]);
+  const [showCreateTeam, setShowCreateTeam] = useState(false);
+  const [showJoinTeam, setShowJoinTeam] = useState(false);
+  const [loading, setLoading] = useState(true);
+  
+  // Tab state
+  const [activeTab, setActiveTab] = useState<'teams' | 'records'>('teams');
+  
+  // Records state
+  const [allTeams, setAllTeams] = useState<Team[]>([]);
+  const [selectedTeamId, setSelectedTeamId] = useState<string | null>(null);
+  const [teamMessages, setTeamMessages] = useState<Message[]>([]);
+  const [selectedMessage, setSelectedMessage] = useState<Message | null>(null);
+  const [messagesLoading, setMessagesLoading] = useState(false);
+
+  // Create team state
+  const [newTeam, setNewTeam] = useState({
+    name: '',
+    sport: ''
+  });
+
+  // Join team state
+  const [teamCode, setTeamCode] = useState('');
+  const [joinTeamRole, setJoinTeamRole] = useState<UserRole>(currentUser?.role || 'player');
+  const [jerseyNumber, setJerseyNumber] = useState('');
+  const [position, setPosition] = useState('');
+
+  const [recordsTeamUsers, setRecordsTeamUsers] = useState<{ [teamId: string]: User[] }>({});
+  const [expandedMessageId, setExpandedMessageId] = useState<string | null>(null);
+
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    fetchUserTeams();
+    if (currentUser?.role === 'admin') {
+      fetchAllAdminTeams();
+    }
+  }, [currentUser]);
+
+  useEffect(() => {
+    if (selectedTeamId && activeTab === 'records') {
+      fetchTeamMessages(selectedTeamId);
+    }
+  }, [selectedTeamId, activeTab]);
+
+  useEffect(() => {
+    if (selectedTeamId && activeTab === 'records') {
+      fetchTeamMessages(selectedTeamId);
+      fetchTeamUsersForRecords(selectedTeamId);
+    }
+  }, [selectedTeamId, activeTab]);
+
+  const fetchUserTeams = async () => {
+    if (!currentUser) return;
+
+    try {
+      const teamMembersRef = collection(db, 'team_members');
+      
+      const membershipsQuery = query(
+        teamMembersRef,
+        where('userId', '==', currentUser.uid)
+      );
+      
+      const membershipsSnapshot = await getDocs(membershipsQuery);
+      const teamIds = membershipsSnapshot.docs.map(doc => doc.data().teamId);
+
+      if (teamIds.length === 0) {
+        setTeams([]);
+        setLoading(false);
+        return;
+      }
+
+      const teamPromises = teamIds.map(teamId => getDoc(doc(db, 'teams', teamId)));
+      const teamDocs = await Promise.all(teamPromises);
+      
+      const userTeams = teamDocs
+        .filter(doc => doc.exists())
+        .map(doc => ({
+          id: doc.id,
+          ...doc.data(),
+          createdAt: doc.data()?.createdAt?.toDate()
+        })) as Team[];
+
+      setTeams(userTeams);
+    } catch (error) {
+      console.error('Error fetching teams:', error);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const fetchAllAdminTeams = async () => {
+    if (!currentUser) return;
+
+    try {
+      const teamMembersRef = collection(db, 'team_members');
+      const adminQuery = query(
+        teamMembersRef,
+        where('userId', '==', currentUser.uid),
+        where('role', '==', 'admin')
+      );
+
+      const membershipsSnapshot = await getDocs(adminQuery);
+      const teamIds = membershipsSnapshot.docs.map(doc => doc.data().teamId);
+
+      if (teamIds.length === 0) {
+        setAllTeams([]);
+        return;
+      }
+
+      const teamPromises = teamIds.map(teamId => getDoc(doc(db, 'teams', teamId)));
+      const teamDocs = await Promise.all(teamPromises);
+      
+      const adminTeams = teamDocs
+        .filter(doc => doc.exists())
+        .map(doc => ({
+          id: doc.id,
+          ...doc.data(),
+          createdAt: doc.data()?.createdAt?.toDate()
+        })) as Team[];
+
+      setAllTeams(adminTeams);
+    } catch (error) {
+      console.error('Error fetching admin teams:', error);
+    }
+  };
+
+  const fetchTeamMessages = async (teamId: string) => {
+    setMessagesLoading(true);
+    try {
+      const messagesRef = collection(db, 'messages');
+      const q = query(
+        messagesRef,
+        where('teamId', '==', teamId),
+        orderBy('createdAt', 'desc')
+      );
+
+      const snapshot = await getDocs(q);
+      const messages = snapshot.docs.map(doc => ({
+        id: doc.id,
+        ...doc.data(),
+        createdAt: doc.data().createdAt.toDate()
+      })) as Message[];
+
+      setTeamMessages(messages);
+    } catch (error) {
+      console.error('Error fetching team messages:', error);
+    } finally {
+      setMessagesLoading(false);
+    }
+  };
+
+  const fetchTeamUsersForRecords = async (teamId: string) => {
+    try {
+      const teamMembersRef = collection(db, 'team_members');
+      const membersQuery = query(
+        teamMembersRef,
+        where('teamId', '==', teamId)
+      );
+
+      const membersSnapshot = await getDocs(membersQuery);
+      const userIds = membersSnapshot.docs.map(doc => doc.data().userId);
+
+      const userPromises = userIds.map(userId => 
+        getDoc(doc(db, 'users', userId))
+      );
+      const userDocs = await Promise.all(userPromises);
+      
+      const users = userDocs
+        .map(userDoc => {
+          if (userDoc.exists()) {
+            return userDoc.data() as User;
+          }
+          return null;
+        })
+        .filter(user => user !== null) as User[];
+
+      setRecordsTeamUsers(prev => ({
+        ...prev,
+        [teamId]: users
+      }));
+    } catch (error) {
+      console.error('Error fetching team users for records:', error);
+    }
+  };
+
+  const getRecipientNames = (recipientIds: string[], teamId: string, expanded: boolean = false) => {
+    const users = recordsTeamUsers[teamId] || [];
+    const recipients = recipientIds
+      .map(id => users.find(u => u.uid === id)?.displayName)
+      .filter(Boolean);
+    
+    if (recipients.length === 0) return 'Unknown recipients';
+    
+    if (!expanded && recipients.length > 3) {
+      const shown = recipients.slice(0, 3).join(', ');
+      const remaining = recipients.length - 3;
+      return `${shown} +${remaining} more`;
+    }
+    
+    return recipients.join(', ');
+  };
+
+  const generateTeamCode = () => {
+    const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    const numbers = '0123456789';
+    
+    let code = '';
+    for (let i = 0; i < 3; i++) {
+      code += letters.charAt(Math.floor(Math.random() * letters.length));
+    }
+    for (let i = 0; i < 3; i++) {
+      code += numbers.charAt(Math.floor(Math.random() * numbers.length));
+    }
+    
+    return code;
+  };
+
+  
+
+  const handleCreateTeam = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!currentUser) return;
+
+    setError('');
+
+    try {
+      const teamCode = generateTeamCode();
+      
+      const teamsRef = collection(db, 'teams');
+      const codeQuery = query(teamsRef, where('teamCode', '==', teamCode));
+      const existingTeam = await getDocs(codeQuery);
+      
+      if (!existingTeam.empty) {
+        return handleCreateTeam(e);
+      }
+
+      const teamDoc = await addDoc(collection(db, 'teams'), {
+        teamCode: teamCode,
+        name: newTeam.name,
+        sport: newTeam.sport,
+        createdAt: Timestamp.now(),
+        createdBy: currentUser.uid,
+        wins: 0,
+        losses: 0,
+        ties: 0
+      });
+
+      // Create team member record - no jersey/position for admin
+      await addDoc(collection(db, 'team_members'), {
+        teamId: teamDoc.id,
+        userId: currentUser.uid,
+        role: 'admin',
+        joinedAt: Timestamp.now()
+        // Explicitly NOT including jerseyNumber or position
+      });
+
+      await updateDoc(doc(db, 'users', currentUser.uid), {
+        teamIds: [...(currentUser.teamIds || []), teamDoc.id]
+      });
+
+      setNewTeam({ name: '', sport: '' });
+      setShowCreateTeam(false);
+      await refreshUser();
+      fetchUserTeams();
+      fetchAllAdminTeams();
+    } catch (error) {
+      console.error('Error creating team:', error);
+      setError('Failed to create team. Please try again.');
+    }
+  };
+
+  const handleJoinTeam = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!currentUser) return;
+
+    setError('');
+
+    try {
+      const teamsRef = collection(db, 'teams');
+      const codeQuery = query(teamsRef, where('teamCode', '==', teamCode.toUpperCase()));
+      const teamSnapshot = await getDocs(codeQuery);
+
+      if (teamSnapshot.empty) {
+        setError('Invalid team code. Please check and try again.');
+        return;
+      }
+
+      const teamDoc = teamSnapshot.docs[0];
+      const teamId = teamDoc.id;
+
+      const teamMembersRef = collection(db, 'team_members');
+      const memberQuery = query(
+        teamMembersRef,
+        where('teamId', '==', teamId),
+        where('userId', '==', currentUser.uid)
+      );
+      const existingMember = await getDocs(memberQuery);
+
+      if (!existingMember.empty) {
+        setError('You are already a member of this team.');
+        return;
+      }
+
+      const memberData: any = {
+        teamId: teamId,
+        userId: currentUser.uid,
+        role: joinTeamRole,
+        joinedAt: Timestamp.now()
+      };
+
+      // Only add player-specific fields if role is player AND fields are filled
+      if (joinTeamRole === 'player') {
+        // Only add jerseyNumber if it's not empty
+        if (jerseyNumber.trim()) {
+          memberData.jerseyNumber = jerseyNumber.trim();
+        }
+        // Only add position if it's not empty
+        if (position.trim()) {
+          memberData.position = position.trim();
+        }
+      }
+
+      await addDoc(collection(db, 'team_members'), memberData);
+
+      await updateDoc(doc(db, 'users', currentUser.uid), {
+        teamIds: [...(currentUser.teamIds || []), teamId]
+      });
+
+      onTeamSelect(teamId);
+    } catch (error) {
+      console.error('Error joining team:', error);
+      setError('Failed to join team. Please try again.');
+    }
+  };
+
+  const formatDate = (date: Date) => {
+    return date.toLocaleString('en-US', {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit'
+    });
+  };
+
+  const getTeamById = (teamId: string | null) => {
+    return allTeams.find(t => t.id === teamId);
+  };
+
+  return (
+    <div className="app-layout">
+      {/* Mobile Header */}
+      <div className="mobile-header">
+        <div className="mobile-header-left">
+          <span className="mobile-header-title">My Teams</span>
+        </div>
+        <button onClick={logout} className="mobile-logout-btn">
+          Sign Out
+        </button>
+      </div>
+
+      {/* Desktop Navigation */}
+      <nav className="navigation">
+        <div className="nav-brand">
+          <h2>Gator Sports</h2>
+          <span className="user-badge">{currentUser?.role}</span>
+        </div>
+
+        <div className="nav-links">
+          {/* Empty for team selector page */}
+        </div>
+
+        <div className="nav-user">
+          <div className="user-info">
+            <span className="user-name">{currentUser?.displayName}</span>
+            <span className="user-email">{currentUser?.email}</span>
+          </div>
+          <button onClick={logout} className="logout-button">
+            Sign Out
+          </button>
+        </div>
+      </nav>
+
+      {/* Main Content */}
+      <main className="app-main">
+        <div className="team-selector-content">
+          <div className="welcome-section">
+            <h1>My Teams</h1>
+            <p className="welcome-subtitle">
+              {activeTab === 'teams' ? 'Select a team to get started' : 'View message records across your teams'}
+            </p>
+          </div>
+
+          {/* Tabs (only show for admin) */}
+          {currentUser?.role === 'admin' && (
+            <div className="team-selector-tabs">
+              <button
+                className={`selector-tab ${activeTab === 'teams' ? 'active' : ''}`}
+                onClick={() => setActiveTab('teams')}
+              >
+                My Teams
+              </button>
+              <button
+                className={`selector-tab ${activeTab === 'records' ? 'active' : ''}`}
+                onClick={() => setActiveTab('records')}
+              >
+                📁 Records
+              </button>
+            </div>
+          )}
+
+          {activeTab === 'teams' ? (
+            <>
+              {error && <div className="error-message">{error}</div>}
+
+              <div className="team-actions">
+                {currentUser?.role === 'admin' && (
+                  <button 
+                    className="create-team-button"
+                    onClick={() => {
+                      setShowCreateTeam(!showCreateTeam);
+                      setShowJoinTeam(false);
+                      setError('');
+                    }}
+                  >
+                    {showCreateTeam ? '✕ Cancel' : '+ Create Team'}
+                  </button>
+                )}
+                {currentUser?.role !== 'admin' && (
+                  <button 
+                    className="join-team-button"
+                    onClick={() => {
+                      setShowJoinTeam(!showJoinTeam);
+                      setShowCreateTeam(false);
+                      setError('');
+                    }}
+                  >
+                    {showJoinTeam ? '✕ Cancel' : '🔗 Join Team'}
+                  </button>
+                )}
+              </div>
+
+              {showCreateTeam && (
+                <form onSubmit={handleCreateTeam} className="team-form">
+                  <h3>Create New Team</h3>
+                  <div className="form-row">
+                    <div className="form-group">
+                      <label>Team Name</label>
+                      <input
+                        type="text"
+                        value={newTeam.name}
+                        onChange={(e) => setNewTeam({ ...newTeam, name: e.target.value })}
+                        required
+                        placeholder="e.g., Eagles U14"
+                      />
+                    </div>
+                    <div className="form-group">
+                      <label>Sport</label>
+                      <input
+                        type="text"
+                        value={newTeam.sport}
+                        onChange={(e) => setNewTeam({ ...newTeam, sport: e.target.value })}
+                        required
+                        placeholder="e.g., Soccer, Basketball"
+                      />
+                    </div>
+                  </div>
+                  <button type="submit" className="submit-button">Create Team</button>
+                </form>
+              )}
+
+              {showJoinTeam && (
+                <form onSubmit={handleJoinTeam} className="team-form">
+                  <h3>Join a Team</h3>
+                  <div className="form-row">
+                    <div className="form-group">
+                      <label>Team Code</label>
+                      <input
+                        type="text"
+                        value={teamCode}
+                        onChange={(e) => setTeamCode(e.target.value.toUpperCase())}
+                        required
+                        placeholder="e.g., ABC123"
+                        maxLength={6}
+                        style={{ textTransform: 'uppercase' }}
+                      />
+                    </div>
+
+                    <div className="form-group">
+                      <label>Your Role in this Team</label>
+                      <select
+                        value={joinTeamRole}
+                        onChange={(e) => setJoinTeamRole(e.target.value as UserRole)}
+                        required
+                      >
+                        <option value="player">Player</option>
+                        <option value="parent">Parent</option>
+                        <option value="coach">Coach</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  {joinTeamRole === 'player' && (
+                    <div className="form-row">
+                      <div className="form-group">
+                        <label>Jersey Number (Optional)</label>
+                        <input
+                          type="text"
+                          value={jerseyNumber}
+                          onChange={(e) => setJerseyNumber(e.target.value)}
+                          placeholder="##"
+                        />
+                      </div>
+                      <div className="form-group">
+                        <label>Position (Optional)</label>
+                        <input
+                          type="text"
+                          value={position}
+                          onChange={(e) => setPosition(e.target.value)}
+                          placeholder="e.g., Forward, Guard"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  <button type="submit" className="submit-button">Join Team</button>
+                </form>
+              )}
+
+              {loading ? (
+                <div className="loading-state">Loading your teams...</div>
+              ) : teams.length === 0 ? (
+                <div className="empty-state">
+                  <span className="empty-icon">👥</span>
+                  <p>You haven't joined any teams yet</p>
+                  <p className="empty-hint">
+                    {currentUser?.role === 'admin' 
+                      ? 'Create a team to get started!' 
+                      : 'Ask your coach for a team code to join'}
+                  </p>
+                </div>
+              ) : (
+                <div className="teams-grid">
+                  {teams.map(team => (
+                    <div 
+                      key={team.id} 
+                      className="team-card"
+                      onClick={() => onTeamSelect(team.id)}
+                    >
+                      <div className="team-card-icon">
+                        {team.sport === 'Soccer' ? '⚽' :
+                         team.sport === 'Basketball' ? '🏀' :
+                         team.sport === 'Baseball' ? '⚾' :
+                         team.sport === 'Football' ? '🏈' : '🏆'}
+                      </div>
+                      <div className="team-card-content">
+                        <h3>{team.name}</h3>
+                        <p className="team-sport">{team.sport}</p>
+                        <p className="team-code">Code: {team.teamCode}</p>
+                      </div>
+                      <div className="team-card-arrow">→</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
+          ) : (
+            /* Records Tab Content */
+            <div className="records-tab-content">
+              {allTeams.length === 0 ? (
+                <div className="empty-state">
+                  <span className="empty-icon">🏢</span>
+                  <p>You don't manage any teams yet</p>
+                </div>
+              ) : (
+                <div className="teams-records-layout">
+                  {/* Teams Sidebar */}
+                  <div className="teams-sidebar">
+                    <h3 className="sidebar-title">Your Teams</h3>
+                    <div className="teams-list">
+                      {allTeams.map(team => (
+                        <div
+                          key={team.id}
+                          className={`team-folder ${selectedTeamId === team.id ? 'active' : ''}`}
+                          onClick={() => {
+                            setSelectedTeamId(team.id);
+                            setSelectedMessage(null);
+                          }}
+                        >
+                          <span className="folder-icon">📁</span>
+                          <div className="folder-info">
+                            <span className="folder-name">{team.name}</span>
+                            <span className="folder-sport">{team.sport}</span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Messages List */}
+                  <div className="team-messages-section">
+                    {!selectedTeamId ? (
+                      <div className="no-team-selected">
+                        <span className="empty-icon">📁</span>
+                        <p>Select a team to view messages</p>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="messages-section-header">
+                          <h2>{getTeamById(selectedTeamId)?.name} - Message Records</h2>
+                          <span className="message-count">{teamMessages.length} messages</span>
+                        </div>
+
+                        {messagesLoading ? (
+                          <div className="loading-state">Loading messages...</div>
+                        ) : teamMessages.length === 0 ? (
+                          <div className="empty-state">
+                            <span className="empty-icon">✉️</span>
+                            <p>No messages sent in this team yet</p>
+                          </div>
+                        ) : (
+                          <div className="records-messages-list">
+                            {teamMessages.map(message => (
+                              <div
+                                key={message.id}
+                                className={`record-message-item ${selectedMessage?.id === message.id ? 'active' : ''}`}
+                                onClick={() => setSelectedMessage(message)}
+                              >
+                                <div className="record-message-header">
+                                  <span className="record-sender">
+                                    <strong>From:</strong> {message.senderName}
+                                  </span>
+                                  <span className="record-date">{formatDate(message.createdAt)}</span>
+                                </div>
+                                <div className="record-subject">{message.subject}</div>
+                                <div className="record-recipients">
+                                  <strong>To:</strong> {getRecipientNames(message.recipientIds, selectedTeamId, false)}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+
+                  {/* Message Detail */}
+                  <div className="message-detail-section">
+                    {!selectedMessage ? (
+                      <div className="no-message-selected">
+                        <span className="empty-icon">✉️</span>
+                        <p>Select a message to view details</p>
+                      </div>
+                    ) : (
+                      <div className="message-detail-view">
+                        <div className="message-detail-header">
+                          <h3>{selectedMessage.subject}</h3>
+                          <span className="message-detail-date">
+                            {formatDate(selectedMessage.createdAt)}
+                          </span>
+                        </div>
+
+                        <div className="message-detail-meta">
+                          <div className="meta-row">
+                            <span className="meta-label">From:</span>
+                            <span className="meta-value">{selectedMessage.senderName}</span>
+                          </div>
+                          <div className="meta-row">
+                            <span className="meta-label">To:</span>
+                            <div className="meta-value-recipients">
+                              <span className="meta-recipients">
+                                {getRecipientNames(
+                                  selectedMessage.recipientIds, 
+                                  selectedMessage.teamId,
+                                  expandedMessageId === selectedMessage.id
+                                )}
+                              </span>
+                              {selectedMessage.recipientIds.length > 3 && (
+                                <button
+                                  type="button"
+                                  className="show-more-button"
+                                  onClick={() => setExpandedMessageId(
+                                    expandedMessageId === selectedMessage.id ? null : selectedMessage.id
+                                  )}
+                                >
+                                  {expandedMessageId === selectedMessage.id ? 'Show less' : 'Show more'}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          <div className="meta-row">
+                            <span className="meta-label">Team:</span>
+                            <span className="meta-value">{getTeamById(selectedMessage.teamId)?.name}</span>
+                          </div>
+                        </div>
+
+                        <div className="message-detail-body">
+                          <h4>Message:</h4>
+                          <p>{selectedMessage.content}</p>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </main>
+    </div>
+  );
+};
+// ============================================================================
 // NAVIGATION COMPONENT
 // ============================================================================
 
 interface NavigationProps {
   currentPage: string;
   onNavigate: (page: string) => void;
+  onBackToTeams: () => void;
 }
 
-const Navigation: React.FC<NavigationProps> = ({ currentPage, onNavigate }) => {
+interface NavigationProps {
+  currentPage: string;
+  onNavigate: (page: string) => void;
+  onBackToTeams: () => void;
+  onProfileClick: () => void;
+  teamId?: string | null;
+}
+
+const Navigation: React.FC<NavigationProps> = ({ 
+  currentPage, 
+  onNavigate, 
+  onBackToTeams, 
+  onProfileClick,
+  teamId 
+}) => {
   const { currentUser, logout } = useAuth();
+  const [teamName, setTeamName] = useState<string>('');
+
+  useEffect(() => {
+    if (teamId) {
+      fetchTeamName();
+    }
+  }, [teamId]);
+
+  const fetchTeamName = async () => {
+    if (!teamId) return;
+
+    try {
+      const teamDoc = await getDoc(doc(db, 'teams', teamId));
+      if (teamDoc.exists()) {
+        setTeamName(teamDoc.data().name);
+      }
+    } catch (error) {
+      console.error('Error fetching team name:', error);
+    }
+  };
 
   const navItems = [
     { id: 'home', label: 'Home', icon: '🏠' },
@@ -363,9 +1098,13 @@ const Navigation: React.FC<NavigationProps> = ({ currentPage, onNavigate }) => {
   return (
     <nav className="navigation">
       <div className="nav-brand">
-        <h2>Gator Sports</h2>
+        <h2>{teamName || 'Gator Sports'}</h2>
         <span className="user-badge">{currentUser?.role}</span>
       </div>
+
+      <button onClick={onBackToTeams} className="back-to-teams-button">
+        ← Back to Teams
+      </button>
 
       <div className="nav-links">
         {navItems.map(item => (
@@ -381,7 +1120,10 @@ const Navigation: React.FC<NavigationProps> = ({ currentPage, onNavigate }) => {
       </div>
 
       <div className="nav-user">
-        <div className="user-info">
+        <div 
+          className="user-info clickable-user-info"
+          onClick={onProfileClick}
+        >
           <span className="user-name">{currentUser?.displayName}</span>
           <span className="user-email">{currentUser?.email}</span>
         </div>
@@ -394,10 +1136,556 @@ const Navigation: React.FC<NavigationProps> = ({ currentPage, onNavigate }) => {
 };
 
 // ============================================================================
+// TEAMS/RECORDS COMPONENT (Admin Only)
+// ============================================================================
+
+const TeamsRecords: React.FC = () => {
+  const { currentUser } = useAuth();
+  const [allTeams, setAllTeams] = useState<Team[]>([]);
+  const [selectedTeamId, setSelectedTeamId] = useState<string | null>(null);
+  const [teamMessages, setTeamMessages] = useState<Message[]>([]);
+  const [selectedMessage, setSelectedMessage] = useState<Message | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [messagesLoading, setMessagesLoading] = useState(false);
+
+  useEffect(() => {
+    fetchAllTeams();
+  }, [currentUser]);
+
+  useEffect(() => {
+    if (selectedTeamId) {
+      fetchTeamMessages(selectedTeamId);
+    }
+  }, [selectedTeamId]);
+
+  const fetchAllTeams = async () => {
+    if (!currentUser) return;
+
+    try {
+      // Get all teams where user is admin
+      const teamMembersRef = collection(db, 'team_members');
+      const adminQuery = query(
+        teamMembersRef,
+        where('userId', '==', currentUser.uid),
+        where('role', '==', 'admin')
+      );
+
+      const membershipsSnapshot = await getDocs(adminQuery);
+      const teamIds = membershipsSnapshot.docs.map(doc => doc.data().teamId);
+
+      if (teamIds.length === 0) {
+        setAllTeams([]);
+        setLoading(false);
+        return;
+      }
+
+      // Fetch all teams
+      const teamPromises = teamIds.map(teamId => getDoc(doc(db, 'teams', teamId)));
+      const teamDocs = await Promise.all(teamPromises);
+      
+      const teams = teamDocs
+        .filter(doc => doc.exists())
+        .map(doc => ({
+          id: doc.id,
+          ...doc.data(),
+          createdAt: doc.data()?.createdAt?.toDate()
+        })) as Team[];
+
+      setAllTeams(teams);
+    } catch (error) {
+      console.error('Error fetching teams:', error);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const fetchTeamMessages = async (teamId: string) => {
+    setMessagesLoading(true);
+    try {
+      const messagesRef = collection(db, 'messages');
+      const q = query(
+        messagesRef,
+        where('teamId', '==', teamId),
+        orderBy('createdAt', 'desc')
+      );
+
+      const snapshot = await getDocs(q);
+      const messages = snapshot.docs.map(doc => ({
+        id: doc.id,
+        ...doc.data(),
+        createdAt: doc.data().createdAt.toDate()
+      })) as Message[];
+
+      setTeamMessages(messages);
+    } catch (error) {
+      console.error('Error fetching team messages:', error);
+    } finally {
+      setMessagesLoading(false);
+    }
+  };
+
+  const formatDate = (date: Date) => {
+    return date.toLocaleString('en-US', {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit'
+    });
+  };
+
+  const getTeamById = (teamId: string | null) => {
+    return allTeams.find(t => t.id === teamId);
+  };
+
+  return (
+    <div className="teams-records-container">
+      <div className="teams-records-header">
+        <h1>Team Records</h1>
+        <p className="subtitle">View all messages across your teams</p>
+      </div>
+
+      {loading ? (
+        <div className="loading-state">Loading teams...</div>
+      ) : allTeams.length === 0 ? (
+        <div className="empty-state">
+          <span className="empty-icon">🏢</span>
+          <p>You don't manage any teams yet</p>
+        </div>
+      ) : (
+        <div className="teams-records-layout">
+          {/* Teams Sidebar */}
+          <div className="teams-sidebar">
+            <h3 className="sidebar-title">Your Teams</h3>
+            <div className="teams-list">
+              {allTeams.map(team => (
+                <div
+                  key={team.id}
+                  className={`team-folder ${selectedTeamId === team.id ? 'active' : ''}`}
+                  onClick={() => {
+                    setSelectedTeamId(team.id);
+                    setSelectedMessage(null);
+                  }}
+                >
+                  <span className="folder-icon">📁</span>
+                  <div className="folder-info">
+                    <span className="folder-name">{team.name}</span>
+                    <span className="folder-sport">{team.sport}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Messages List */}
+          <div className="team-messages-section">
+            {!selectedTeamId ? (
+              <div className="no-team-selected">
+                <span className="empty-icon">📁</span>
+                <p>Select a team to view messages</p>
+              </div>
+            ) : (
+              <>
+                <div className="messages-section-header">
+                  <h2>{getTeamById(selectedTeamId)?.name} - Message Records</h2>
+                  <span className="message-count">{teamMessages.length} messages</span>
+                </div>
+
+                {messagesLoading ? (
+                  <div className="loading-state">Loading messages...</div>
+                ) : teamMessages.length === 0 ? (
+                  <div className="empty-state">
+                    <span className="empty-icon">✉️</span>
+                    <p>No messages sent in this team yet</p>
+                  </div>
+                ) : (
+                  <div className="records-messages-list">
+                    {teamMessages.map(message => (
+                      <div
+                        key={message.id}
+                        className={`record-message-item ${selectedMessage?.id === message.id ? 'active' : ''}`}
+                        onClick={() => setSelectedMessage(message)}
+                      >
+                        <div className="record-message-header">
+                          <span className="record-sender">
+                            <strong>From:</strong> {message.senderName}
+                          </span>
+                          <span className="record-date">{formatDate(message.createdAt)}</span>
+                        </div>
+                        <div className="record-subject">{message.subject}</div>
+                        <div className="record-recipients">
+                          <strong>To:</strong> {message.recipientIds.length} recipient
+                          {message.recipientIds.length !== 1 ? 's' : ''}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+
+          {/* Message Detail */}
+          <div className="message-detail-section">
+            {!selectedMessage ? (
+              <div className="no-message-selected">
+                <span className="empty-icon">✉️</span>
+                <p>Select a message to view details</p>
+              </div>
+            ) : (
+              <div className="message-detail-view">
+                <div className="message-detail-header">
+                  <h3>{selectedMessage.subject}</h3>
+                  <span className="message-detail-date">
+                    {formatDate(selectedMessage.createdAt)}
+                  </span>
+                </div>
+
+                <div className="message-detail-meta">
+                  <div className="meta-row">
+                    <span className="meta-label">From:</span>
+                    <span className="meta-value">{selectedMessage.senderName}</span>
+                  </div>
+                  <div className="meta-row">
+                    <span className="meta-label">To:</span>
+                    <span className="meta-value">
+                      {selectedMessage.recipientIds.length} recipient
+                      {selectedMessage.recipientIds.length !== 1 ? 's' : ''}
+                    </span>
+                  </div>
+                  <div className="meta-row">
+                    <span className="meta-label">Team:</span>
+                    <span className="meta-value">{getTeamById(selectedMessage.teamId)?.name}</span>
+                  </div>
+                </div>
+
+                <div className="message-detail-body">
+                  <h4>Message:</h4>
+                  <p>{selectedMessage.content}</p>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+// ============================================================================
+// PROFILE COMPONENT
+// ============================================================================
+
+// ============================================================================
+// PROFILE COMPONENT
+// ============================================================================
+
+const Profile: React.FC<{ onClose: () => void; teamId: string }> = ({ onClose, teamId }) => {
+  const { currentUser, refreshUser } = useAuth();
+  const [isEditing, setIsEditing] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [success, setSuccess] = useState('');
+  const [currentTeam, setCurrentTeam] = useState<Team | null>(null);
+  const [teamMemberId, setTeamMemberId] = useState<string | null>(null);
+  const [teamMemberData, setTeamMemberData] = useState<{
+    jerseyNumber?: string;
+    position?: string;
+  }>({});
+
+  const [editData, setEditData] = useState({
+    displayName: currentUser?.displayName || '',
+    email: currentUser?.email || '',
+    jerseyNumber: '',
+    position: ''
+  });
+
+  useEffect(() => {
+    if (teamId && currentUser) {
+      fetchTeamInfo();
+      fetchTeamMemberInfo();
+    }
+  }, [teamId, currentUser]);
+
+  const fetchTeamInfo = async () => {
+    if (!teamId) return;
+
+    try {
+      const teamDoc = await getDoc(doc(db, 'teams', teamId));
+      if (teamDoc.exists()) {
+        setCurrentTeam({
+          id: teamDoc.id,
+          ...teamDoc.data(),
+          createdAt: teamDoc.data().createdAt?.toDate()
+        } as Team);
+      }
+    } catch (error) {
+      console.error('Error fetching team:', error);
+    }
+  };
+
+  const fetchTeamMemberInfo = async () => {
+    if (!teamId || !currentUser) return;
+
+    try {
+      const teamMembersRef = collection(db, 'team_members');
+      const q = query(
+        teamMembersRef,
+        where('teamId', '==', teamId),
+        where('userId', '==', currentUser.uid)
+      );
+
+      const snapshot = await getDocs(q);
+      if (!snapshot.empty) {
+        const memberDoc = snapshot.docs[0];
+        setTeamMemberId(memberDoc.id);
+        const data = memberDoc.data();
+        
+        // Explicitly handle undefined/missing fields
+        const jerseyNumber = data.jerseyNumber !== undefined ? data.jerseyNumber : '';
+        const position = data.position !== undefined ? data.position : '';
+        
+        setTeamMemberData({
+          jerseyNumber: jerseyNumber,
+          position: position
+        });
+        setEditData(prev => ({
+          ...prev,
+          jerseyNumber: jerseyNumber,
+          position: position
+        }));
+      } else {
+        // No team member record found - set empty defaults
+        setTeamMemberData({
+          jerseyNumber: '',
+          position: ''
+        });
+        setEditData(prev => ({
+          ...prev,
+          jerseyNumber: '',
+          position: ''
+        }));
+      }
+    } catch (error) {
+      console.error('Error fetching team member info:', error);
+    }
+  };
+
+  const handleSave = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!currentUser) return;
+
+    setLoading(true);
+    setError('');
+    setSuccess('');
+
+    try {
+      // Update user document - display name
+      await updateDoc(doc(db, 'users', currentUser.uid), {
+        displayName: editData.displayName
+      });
+
+      // Update team_members document if user is a player and has team membership
+      if (currentUser.role === 'player' && teamMemberId) {
+        await updateDoc(doc(db, 'team_members', teamMemberId), {
+          jerseyNumber: editData.jerseyNumber,
+          position: editData.position
+        });
+        setTeamMemberData({
+          jerseyNumber: editData.jerseyNumber,
+          position: editData.position
+        });
+      }
+
+      // Refresh user data
+      await refreshUser();
+
+      setSuccess('Profile updated successfully!');
+      setIsEditing(false);
+
+      // Clear success message after 3 seconds
+      setTimeout(() => setSuccess(''), 3000);
+    } catch (err: any) {
+      console.error('Error updating profile:', err);
+      setError(err.message || 'Failed to update profile');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleCancel = () => {
+    setEditData({
+      displayName: currentUser?.displayName || '',
+      email: currentUser?.email || '',
+      jerseyNumber: teamMemberData.jerseyNumber || '',
+      position: teamMemberData.position || ''
+    });
+    setIsEditing(false);
+    setError('');
+  };
+
+  if (!currentUser) return null;
+
+  return (
+    <div className="profile-container">
+      <div className="profile-header">
+        <div className="profile-header-left">
+          <button onClick={onClose} className="back-button">
+            ← Back
+          </button>
+          <h1>Profile</h1>
+        </div>
+        {!isEditing && (
+          <button 
+            className="edit-profile-button"
+            onClick={() => setIsEditing(true)}
+          >
+            ✏️ Edit Profile
+          </button>
+        )}
+      </div>
+
+      {error && <div className="error-message">{error}</div>}
+      {success && <div className="success-message">{success}</div>}
+
+      <div className="profile-content">
+        <div className="profile-card">
+          <div className="profile-avatar-section">
+            <div className="profile-avatar-large">
+              {currentUser.displayName.charAt(0).toUpperCase()}
+            </div>
+            <div className="profile-role-badge-large">
+              {currentUser.role}
+            </div>
+          </div>
+
+          {!isEditing ? (
+            <div className="profile-info-view">
+              <div className="profile-section">
+                <h3>Personal Information</h3>
+                <div className="info-grid">
+                  <div className="info-item">
+                    <span className="info-label">Full Name</span>
+                    <span className="info-value">{currentUser.displayName}</span>
+                  </div>
+                  <div className="info-item">
+                    <span className="info-label">Email</span>
+                    <span className="info-value">{currentUser.email}</span>
+                  </div>
+                  <div className="info-item">
+                    <span className="info-label">Role</span>
+                    <span className="info-value capitalize">{currentUser.role}</span>
+                  </div>
+                </div>
+              </div>
+
+              {currentUser.role === 'player' && currentTeam && (
+                <div className="profile-section">
+                  <h3>Player Information - {currentTeam.name}</h3>
+                  <div className="info-grid">
+                    <div className="info-item">
+                      <span className="info-label">Jersey Number</span>
+                      <span className="info-value">
+                        {teamMemberData.jerseyNumber || 'Not set'}
+                      </span>
+                    </div>
+                    <div className="info-item">
+                      <span className="info-label">Position</span>
+                      <span className="info-value">
+                        {teamMemberData.position || 'Not set'}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <form onSubmit={handleSave} className="profile-edit-form">
+              <div className="profile-section">
+                <h3>Edit Information</h3>
+                
+                <div className="form-group">
+                  <label>Full Name</label>
+                  <input
+                    type="text"
+                    value={editData.displayName}
+                    onChange={(e) => setEditData({ ...editData, displayName: e.target.value })}
+                    required
+                    placeholder="Your full name"
+                  />
+                </div>
+
+                <div className="form-group">
+                  <label>Email</label>
+                  <input
+                    type="email"
+                    value={editData.email}
+                    disabled
+                    className="disabled-input"
+                  />
+                  <small className="input-hint">Email cannot be changed</small>
+                </div>
+
+                {currentUser.role === 'player' && currentTeam && (
+                  <>
+                    <div className="form-divider">
+                      <h4>Player Info for {currentTeam.name}</h4>
+                    </div>
+
+                    <div className="form-row">
+                      <div className="form-group">
+                        <label>Jersey Number</label>
+                        <input
+                          type="text"
+                          value={editData.jerseyNumber}
+                          onChange={(e) => setEditData({ ...editData, jerseyNumber: e.target.value })}
+                          placeholder="##"
+                        />
+                      </div>
+
+                      <div className="form-group">
+                        <label>Position</label>
+                        <input
+                          type="text"
+                          value={editData.position}
+                          onChange={(e) => setEditData({ ...editData, position: e.target.value })}
+                          placeholder="e.g., Forward, Guard"
+                        />
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
+
+              <div className="form-actions">
+                <button 
+                  type="button" 
+                  onClick={handleCancel}
+                  className="cancel-button"
+                  disabled={loading}
+                >
+                  Cancel
+                </button>
+                <button 
+                  type="submit" 
+                  className="save-button"
+                  disabled={loading}
+                >
+                  {loading ? 'Saving...' : 'Save Changes'}
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+// ============================================================================
 // HOME COMPONENT
 // ============================================================================
 
-const Home: React.FC = () => {
+const Home: React.FC<{ teamId: string }> = ({ teamId }) => {
   const { currentUser } = useAuth();
   const [upcomingEvents, setUpcomingEvents] = useState<Event[]>([]);
   const [allAvailabilities, setAllAvailabilities] = useState<Availability[]>([]);
@@ -406,10 +1694,13 @@ const Home: React.FC = () => {
   const [showEventDetail, setShowEventDetail] = useState(false);
   const [isEditingEvent, setIsEditingEvent] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [currentTeam, setCurrentTeam] = useState<Team | null>(null);
+  const [codeCopied, setCodeCopied] = useState(false);
 
   const [editEvent, setEditEvent] = useState({
-    title: '',
     type: 'practice' as 'game' | 'practice' | 'other',
+    homeAway: 'home' as 'home' | 'away',
+    title: '',
     date: '',
     time: '',
     location: '',
@@ -419,7 +1710,25 @@ const Home: React.FC = () => {
   useEffect(() => {
     fetchUpcomingEvents();
     fetchTeamUsers();
-  }, [currentUser]);
+    fetchCurrentTeam();
+  }, [currentUser, teamId]);
+
+  const fetchCurrentTeam = async () => {
+    if (!teamId) return;
+
+    try {
+      const teamDoc = await getDoc(doc(db, 'teams', teamId));
+      if (teamDoc.exists()) {
+        setCurrentTeam({
+          id: teamDoc.id,
+          ...teamDoc.data(),
+          createdAt: teamDoc.data().createdAt?.toDate()
+        } as Team);
+      }
+    } catch (error) {
+      console.error('Error fetching team:', error);
+    }
+  };
 
   const fetchTeamUsers = async () => {
     if (!currentUser) return;
@@ -428,7 +1737,7 @@ const Home: React.FC = () => {
       const usersRef = collection(db, 'users');
       const q = query(
         usersRef,
-        where('teamId', '==', currentUser.teamId)
+        where('teamId', '==', teamId)
       );
 
       const snapshot = await getDocs(q);
@@ -450,7 +1759,7 @@ const Home: React.FC = () => {
       const eventsRef = collection(db, 'events');
       const q = query(
         eventsRef,
-        where('teamId', '==', currentUser.teamId),
+        where('teamId', '==', teamId),
         where('date', '>=', Timestamp.now()),
         orderBy('date', 'asc'),
         limit(5)
@@ -485,16 +1794,25 @@ const Home: React.FC = () => {
   };
 
   const handleEventClick = (event: Event) => {
-    if (currentUser?.role === 'admin') {
+    if (currentUser?.role === 'admin' || currentUser?.role === 'coach') {
       setSelectedEvent(event);
       setShowEventDetail(true);
       setIsEditingEvent(false);
       
-      // Prepare edit form with current event data
       const eventDate = new Date(event.date);
+      
+      // Determine home/away from title
+      let homeAway: 'home' | 'away' = 'home';
+      if (event.type === 'game') {
+        if (event.title.startsWith('@') || event.title.toLowerCase().includes('away')) {
+          homeAway = 'away';
+        }
+      }
+      
       setEditEvent({
-        title: event.title,
         type: event.type,
+        homeAway: homeAway,
+        title: event.title,
         date: eventDate.toISOString().split('T')[0],
         time: eventDate.toTimeString().slice(0, 5),
         location: event.location,
@@ -533,6 +1851,37 @@ const Home: React.FC = () => {
       setSelectedEvent(updatedEvent);
     } catch (error) {
       console.error('Error updating event:', error);
+    }
+  };
+
+  const handleDeleteEvent = async () => {
+    if (!currentUser || !selectedEvent) return;
+    
+    // Confirm before deleting
+    if (!window.confirm(`Are you sure you want to delete "${selectedEvent.title}"? This action cannot be undone.`)) {
+      return;
+    }
+
+    try {
+      // Delete the event
+      await deleteDoc(doc(db, 'events', selectedEvent.id));
+      
+      // Delete all associated availabilities
+      const availRef = collection(db, 'availabilities');
+      const availQuery = query(availRef, where('eventId', '==', selectedEvent.id));
+      const availSnapshot = await getDocs(availQuery);
+      
+      // Delete all availability documents
+      const deletePromises = availSnapshot.docs.map(doc => deleteDoc(doc.ref));
+      await Promise.all(deletePromises);
+      
+      // Close modal and refresh events
+      setShowEventDetail(false);
+      setSelectedEvent(null);
+      fetchUpcomingEvents(); 
+    } catch (error) {
+      console.error('Error deleting event:', error);
+      alert('Failed to delete event. Please try again.');
     }
   };
 
@@ -630,18 +1979,36 @@ const Home: React.FC = () => {
         <div className="stat-card">
           <div className="stat-icon">🏆</div>
           <div className="stat-content">
-            <span className="stat-label">Your Role</span>
-            <span className="stat-value">{currentUser?.role}</span>
+            <span className="stat-label">Team Record</span>
+            <span className="stat-value record-value">
+              {currentTeam?.wins || 0}-{currentTeam?.losses || 0}
+              {(currentTeam?.ties || 0) > 0 && `-${currentTeam?.ties}`}
+            </span>
           </div>
         </div>
 
-        <div className="stat-card">
-          <div className="stat-icon">📊</div>
-          <div className="stat-content">
-            <span className="stat-label">Team ID</span>
-            <span className="stat-value">{currentUser?.teamId}</span>
+        {(currentUser?.role === 'admin' || currentUser?.role === 'coach') && currentTeam && (
+          <div 
+            className="stat-card"
+            onClick={() => {
+              navigator.clipboard.writeText(currentTeam.teamCode);
+              setCodeCopied(true);
+              setTimeout(() => setCodeCopied(false), 2000);
+            }}
+            style={{ cursor: 'pointer' }}
+          >
+            <div className="stat-icon">🔗</div>
+            <div className="stat-content">
+              <span className="stat-label">
+                {codeCopied ? 'Copied!' : 'Team Code (Click to Copy)'}
+              </span>
+              <span className="stat-value">{currentTeam.teamCode}</span>
+              <span style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '8px', display: 'block' }}>
+                Share this code with players, parents, and coaches to join your team
+              </span>
+            </div>
           </div>
-        </div>
+        )}
       </div>
 
       {/* Event Detail Modal */}
@@ -657,7 +2024,15 @@ const Home: React.FC = () => {
               {!isEditingEvent ? (
                 <>
                   <div className="event-detail-section">
-                    <h3>Event Details</h3>
+                    <div className="section-header-with-action">
+                      <h3>Event Details</h3>
+                      <button 
+                        className="edit-event-button-inline"
+                        onClick={() => setIsEditingEvent(true)}
+                      >
+                        ✏️ Edit Event
+                      </button>
+                    </div>
                     <div className="detail-grid">
                       <div className="detail-item">
                         <span className="detail-label">Type</span>
@@ -758,10 +2133,10 @@ const Home: React.FC = () => {
 
                   <div className="modal-actions">
                     <button 
-                      className="edit-event-button"
-                      onClick={() => setIsEditingEvent(true)}
+                      className="delete-event-button"
+                      onClick={handleDeleteEvent}
                     >
-                      ✏️ Edit Event
+                      🗑️ Delete Event
                     </button>
                   </div>
                 </>
@@ -769,25 +2144,59 @@ const Home: React.FC = () => {
                 <form onSubmit={handleUpdateEvent} className="edit-event-form">
                   <div className="form-row">
                     <div className="form-group">
+                      <label>Type</label>
+                      <select
+                        value={editEvent.type}
+                        onChange={(e) => {
+                          const type = e.target.value as 'game' | 'practice' | 'other';
+                          const titleMap = {
+                            practice: 'Practice',
+                            game: editEvent.homeAway === 'home' ? 'vs. TBD' : '@ TBD',
+                            other: 'Event'
+                          };
+                          setEditEvent({ ...editEvent, type: type, title: titleMap[type] });
+                        }}
+                      >
+                        <option value="practice">Practice</option>
+                        <option value="game">Game</option>
+                        <option value="other">Other</option>
+                      </select>
+                    </div>
+
+                    {editEvent.type === 'game' && (
+                      <div className="form-group">
+                        <label>Home/Away</label>
+                        <select
+                          value={editEvent.homeAway}
+                          onChange={(e) => {
+                            const homeAway = e.target.value as 'home' | 'away';
+                            const title = homeAway === 'home' ? 'vs. TBD' : '@ TBD';
+                            setEditEvent({ 
+                              ...editEvent, 
+                              homeAway: homeAway,
+                              title: editEvent.type === 'game' ? title : editEvent.title
+                            });
+                          }}
+                        >
+                          <option value="home">Home</option>
+                          <option value="away">Away</option>
+                        </select>
+                      </div>
+                    )}
+
+                    <div className="form-group">
                       <label>Event Title</label>
                       <input
                         type="text"
                         value={editEvent.title}
                         onChange={(e) => setEditEvent({ ...editEvent, title: e.target.value })}
                         required
+                        placeholder={
+                          editEvent.type === 'game' 
+                            ? (editEvent.homeAway === 'home' ? 'vs. Team Name' : '@ Team Name')
+                            : 'Event title'
+                        }
                       />
-                    </div>
-
-                    <div className="form-group">
-                      <label>Type</label>
-                      <select
-                        value={editEvent.type}
-                        onChange={(e) => setEditEvent({ ...editEvent, type: e.target.value as any })}
-                      >
-                        <option value="practice">Practice</option>
-                        <option value="game">Game</option>
-                        <option value="other">Other</option>
-                      </select>
                     </div>
                   </div>
 
@@ -858,9 +2267,10 @@ const Home: React.FC = () => {
 // SCHEDULE COMPONENT
 // ============================================================================
 
-const Schedule: React.FC = () => {
+const Schedule: React.FC<{ teamId: string }> = ({ teamId }) => {
   const { currentUser } = useAuth();
   const [events, setEvents] = useState<Event[]>([]);
+  const [filteredEvents, setFilteredEvents] = useState<Event[]>([]);
   const [availabilities, setAvailabilities] = useState<{ [eventId: string]: Availability }>({});
   const [allAvailabilities, setAllAvailabilities] = useState<Availability[]>([]);
   const [teamUsers, setTeamUsers] = useState<{ [uid: string]: User }>({});
@@ -870,18 +2280,35 @@ const Schedule: React.FC = () => {
   const [isEditingEvent, setIsEditingEvent] = useState(false);
   const [loading, setLoading] = useState(true);
 
+  const [showReportScore, setShowReportScore] = useState(false);
+  const [scoreData, setScoreData] = useState({
+    result: 'win' as 'win' | 'loss' | 'tie',
+    teamScore: '',
+    opponentScore: ''
+  });
+  
+  // Filter and pagination state
+  const [filter, setFilter] = useState<'all' | 'practice' | 'game'>('all');
+  const [currentPage, setCurrentPage] = useState(1);
+  const eventsPerPage = 10;
+
   const [newEvent, setNewEvent] = useState({
-    title: '',
     type: 'practice' as 'game' | 'practice' | 'other',
-    date: '',
+    homeAway: 'home' as 'home' | 'away',
+    title: 'Practice',
+    date: new Date(),
     time: '',
     location: '',
-    description: ''
+    description: '',
+    isRepeating: false,
+    repeatFrequency: 'weekly' as 'daily' | 'weekly' | 'biweekly' | 'monthly',
+    repeatEndDate: null as Date | null
   });
 
   const [editEvent, setEditEvent] = useState({
-    title: '',
     type: 'practice' as 'game' | 'practice' | 'other',
+    homeAway: 'home' as 'home' | 'away',
+    title: '',
     date: '',
     time: '',
     location: '',
@@ -891,22 +2318,35 @@ const Schedule: React.FC = () => {
   useEffect(() => {
     fetchEvents();
     fetchTeamUsers();
-  }, [currentUser]);
+  }, [currentUser, teamId]);
+
+  useEffect(() => {
+    applyFilters();
+  }, [events, filter]);
 
   const fetchTeamUsers = async () => {
     if (!currentUser) return;
 
     try {
-      const usersRef = collection(db, 'users');
+      const teamMembersRef = collection(db, 'team_members');
       const q = query(
-        usersRef,
-        where('teamId', '==', currentUser.teamId)
+        teamMembersRef,
+        where('teamId', '==', teamId)
       );
 
-      const snapshot = await getDocs(q);
+      const membersSnapshot = await getDocs(q);
+      const userIds = membersSnapshot.docs.map(doc => doc.data().userId);
+
+      const userPromises = userIds.map(userId => 
+        getDoc(doc(db, 'users', userId))
+      );
+      const userDocs = await Promise.all(userPromises);
+
       const usersMap: { [uid: string]: User } = {};
-      snapshot.docs.forEach(doc => {
-        usersMap[doc.id] = doc.data() as User;
+      userDocs.forEach(doc => {
+        if (doc.exists()) {
+          usersMap[doc.id] = doc.data() as User;
+        }
       });
 
       setTeamUsers(usersMap);
@@ -922,7 +2362,7 @@ const Schedule: React.FC = () => {
       const eventsRef = collection(db, 'events');
       const q = query(
         eventsRef,
-        where('teamId', '==', currentUser.teamId),
+        where('teamId', '==', teamId),
         orderBy('date', 'asc')
       );
 
@@ -934,7 +2374,24 @@ const Schedule: React.FC = () => {
         endDate: doc.data().endDate?.toDate()
       })) as Event[];
 
-      setEvents(eventsList);
+      // Sort: recent games (within 24hrs) first, then upcoming, then past
+      const now = new Date();
+      const twentyFourHoursAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+      
+      const recentGames = eventsList.filter(e => 
+        e.type === 'game' && 
+        e.date < now && 
+        e.date >= twentyFourHoursAgo
+      );
+      
+      const upcomingEvents = eventsList.filter(e => e.date >= now);
+      
+      const pastEvents = eventsList.filter(e => 
+        e.date < twentyFourHoursAgo
+      );
+      
+      const sortedEvents = [...recentGames, ...upcomingEvents, ...pastEvents];
+      setEvents(sortedEvents);
 
       // Fetch user's own availabilities
       const availRef = collection(db, 'availabilities');
@@ -957,7 +2414,7 @@ const Schedule: React.FC = () => {
       setAvailabilities(availMap);
 
       // Fetch all availabilities for admin view
-      if (currentUser.role === 'admin') {
+      if (currentUser.role === 'admin' || currentUser.role === 'coach') {
         const allAvailQuery = query(availRef);
         const allAvailSnapshot = await getDocs(allAvailQuery);
         const allAvailList = allAvailSnapshot.docs.map(doc => ({
@@ -974,31 +2431,195 @@ const Schedule: React.FC = () => {
     }
   };
 
+  const applyFilters = () => {
+    let filtered = [...events];
+
+    // Apply type filter
+    if (filter === 'practice') {
+      filtered = filtered.filter(e => e.type === 'practice');
+    } else if (filter === 'game') {
+      filtered = filtered.filter(e => e.type === 'game');
+    }
+
+    setFilteredEvents(filtered);
+    setCurrentPage(1); // Reset to first page when filter changes
+  };
+
+  const handleTypeChange = (type: 'game' | 'practice' | 'other') => {
+    const titleMap = {
+      practice: 'Practice',
+      game: newEvent.homeAway === 'home' ? 'vs. TBD' : '@ TBD',
+      other: 'Event'
+    };
+    
+    setNewEvent({
+      ...newEvent,
+      type: type,
+      title: titleMap[type]
+    });
+  };
+
+  const handleHomeAwayChange = (homeAway: 'home' | 'away') => {
+    const title = homeAway === 'home' ? 'vs. TBD' : '@ TBD';
+    
+    setNewEvent({
+      ...newEvent,
+      homeAway: homeAway,
+      title: newEvent.type === 'game' ? title : newEvent.title
+    });
+  };
+
+  const generateRepeatingEvents = (startDate: Date): Date[] => {
+    const events: Date[] = [];
+    let currentDate = new Date(startDate);
+    
+    const endDate = newEvent.repeatEndDate;
+    
+    if (!endDate) {
+      return [startDate];
+    }
+    
+    while (currentDate <= endDate) {
+      events.push(new Date(currentDate));
+      
+      switch (newEvent.repeatFrequency) {
+        case 'daily':
+          currentDate.setDate(currentDate.getDate() + 1);
+          break;
+        case 'weekly':
+          currentDate.setDate(currentDate.getDate() + 7);
+          break;
+        case 'biweekly':
+          currentDate.setDate(currentDate.getDate() + 14);
+          break;
+        case 'monthly':
+          currentDate.setMonth(currentDate.getMonth() + 1);
+          break;
+      }
+    }
+    
+    return events;
+  };
+
+  const handleReportScore = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!currentUser || !selectedEvent) return;
+
+    try {
+      const updates: any = {
+        gameResult: scoreData.result,
+        teamScore: parseInt(scoreData.teamScore),
+        opponentScore: parseInt(scoreData.opponentScore),
+        resultReportedBy: currentUser.uid,
+        resultReportedAt: Timestamp.now()
+      };
+
+      await updateDoc(doc(db, 'events', selectedEvent.id), updates);
+
+      // Update team record
+      await updateTeamRecord(
+        teamId, 
+        scoreData.result
+      );
+
+      setShowReportScore(false);
+      setScoreData({ result: 'win', teamScore: '', opponentScore: '' });
+      fetchEvents();
+      
+      const updatedEvent = {
+        ...selectedEvent,
+        ...updates,
+        resultReportedAt: new Date()
+      };
+      setSelectedEvent(updatedEvent);
+    } catch (error) {
+      console.error('Error reporting score:', error);
+      alert('Failed to report score. Please try again.');
+    }
+  };
+
+  const updateTeamRecord = async (teamId: string, result: 'win' | 'loss' | 'tie') => {
+    try {
+      const teamRef = doc(db, 'teams', teamId);
+      const teamDoc = await getDoc(teamRef);
+      
+      if (teamDoc.exists()) {
+        const currentData = teamDoc.data();
+        const updates: any = {
+          wins: currentData.wins || 0,
+          losses: currentData.losses || 0,
+          ties: currentData.ties || 0
+        };
+
+        if (result === 'win') {
+          updates.wins += 1;
+        } else if (result === 'loss') {
+          updates.losses += 1;
+        } else if (result === 'tie') {
+          updates.ties += 1;
+        }
+
+        await updateDoc(teamRef, updates);
+      }
+    } catch (error) {
+      console.error('Error updating team record:', error);
+    }
+  };
+
   const handleAddEvent = async (e: FormEvent) => {
     e.preventDefault();
     if (!currentUser) return;
 
     try {
-      const dateTime = new Date(`${newEvent.date}T${newEvent.time}`);
+      const eventDate = new Date(newEvent.date);
+      const [hours, minutes] = newEvent.time.split(':');
+      eventDate.setHours(parseInt(hours), parseInt(minutes));
       
-      await addDoc(collection(db, 'events'), {
-        title: newEvent.title,
-        type: newEvent.type,
-        date: Timestamp.fromDate(dateTime),
-        location: newEvent.location,
-        description: newEvent.description,
-        teamId: currentUser.teamId,
-        createdBy: currentUser.uid,
-        createdAt: Timestamp.now()
-      });
+      if (newEvent.isRepeating && newEvent.repeatEndDate) {
+        const events = generateRepeatingEvents(eventDate);
+        
+        const addPromises = events.map(date => 
+          addDoc(collection(db, 'events'), {
+            title: newEvent.title,
+            type: newEvent.type,
+            date: Timestamp.fromDate(date),
+            location: newEvent.location,
+            description: newEvent.description,
+            teamId: teamId,
+            createdBy: currentUser.uid,
+            createdAt: Timestamp.now(),
+            reminderSent: false,
+            reminderSentAt: null
+          })
+        );
+        
+        await Promise.all(addPromises);
+      } else {
+        await addDoc(collection(db, 'events'), {
+          title: newEvent.title,
+          type: newEvent.type,
+          date: Timestamp.fromDate(eventDate),
+          location: newEvent.location,
+          description: newEvent.description,
+          teamId: teamId,
+          createdBy: currentUser.uid,
+          createdAt: Timestamp.now(),
+          reminderSent: false,
+          reminderSentAt: null
+        });
+      }
 
       setNewEvent({
-        title: '',
         type: 'practice',
-        date: '',
+        homeAway: 'home',
+        title: 'Practice',
+        date: new Date(),
         time: '',
         location: '',
-        description: ''
+        description: '',
+        isRepeating: false,
+        repeatFrequency: 'weekly',
+        repeatEndDate: null
       });
       setShowAddEvent(false);
       fetchEvents();
@@ -1025,7 +2646,6 @@ const Schedule: React.FC = () => {
       setIsEditingEvent(false);
       fetchEvents();
       
-      // Update selected event
       const updatedEvent = {
         ...selectedEvent,
         title: editEvent.title,
@@ -1067,16 +2687,25 @@ const Schedule: React.FC = () => {
   };
 
   const handleEventClick = (event: Event) => {
-    if (currentUser?.role === 'admin') {
+    if (currentUser?.role === 'admin' || currentUser?.role === 'coach') {
       setSelectedEvent(event);
       setShowEventDetail(true);
       setIsEditingEvent(false);
       
-      // Prepare edit form with current event data
       const eventDate = new Date(event.date);
+      
+      // Determine home/away from title
+      let homeAway: 'home' | 'away' = 'home';
+      if (event.type === 'game') {
+        if (event.title.startsWith('@') || event.title.toLowerCase().includes('away') || event.title.toLowerCase().includes('at ')) {
+          homeAway = 'away';
+        }
+      }
+      
       setEditEvent({
-        title: event.title,
         type: event.type,
+        homeAway: homeAway,
+        title: event.title,
         date: eventDate.toISOString().split('T')[0],
         time: eventDate.toTimeString().slice(0, 5),
         location: event.location,
@@ -1108,23 +2737,72 @@ const Schedule: React.FC = () => {
 
   const isUpcoming = (date: Date) => date > new Date();
 
+  // Pagination logic
+  const indexOfLastEvent = currentPage * eventsPerPage;
+  const indexOfFirstEvent = indexOfLastEvent - eventsPerPage;
+  const currentEvents = filteredEvents.slice(indexOfFirstEvent, indexOfLastEvent);
+  const totalPages = Math.ceil(filteredEvents.length / eventsPerPage);
+
+  const paginate = (pageNumber: number) => {
+    setCurrentPage(pageNumber);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
   return (
     <div className="schedule-container">
       <div className="schedule-header">
-        <h1>Schedule</h1>
-        {currentUser?.role === 'admin' && (
+        <div className="schedule-header-left">
+          <h1>Schedule</h1>
+          <div className="filter-dropdown">
+            <select 
+              value={filter} 
+              onChange={(e) => setFilter(e.target.value as 'all' | 'practice' | 'game')}
+              className="filter-select"
+            >
+              <option value="all">All Events</option>
+              <option value="practice">Practices</option>
+              <option value="game">Games</option>
+            </select>
+          </div>
+        </div>
+        {(currentUser?.role === 'admin' || currentUser?.role === 'coach') && (
           <button 
             className="add-event-button"
             onClick={() => setShowAddEvent(!showAddEvent)}
           >
-            {showAddEvent ? 'Cancel' : '+ Add Event'}
+            {showAddEvent ? '✕ Cancel' : '+ Add Event'}
           </button>
         )}
       </div>
 
-      {showAddEvent && currentUser?.role === 'admin' && (
+      {showAddEvent && (currentUser?.role === 'admin' || currentUser?.role === 'coach') && (
         <form onSubmit={handleAddEvent} className="add-event-form">
           <div className="form-row">
+            <div className="form-group">
+              <label>Type</label>
+              <select
+                value={newEvent.type}
+                onChange={(e) => handleTypeChange(e.target.value as any)}
+              >
+                <option value="practice">Practice</option>
+                <option value="game">Game</option>
+                <option value="other">Other</option>
+              </select>
+            </div>
+
+            {newEvent.type === 'game' && (
+              <div className="form-group">
+                <label>Home/Away</label>
+                <select
+                  value={newEvent.homeAway}
+                  onChange={(e) => handleHomeAwayChange(e.target.value as 'home' | 'away')}
+                >
+                  <option value="home">Home</option>
+                  <option value="away">Away</option>
+                </select>
+              </div>
+            )}
+
             <div className="form-group">
               <label>Event Title</label>
               <input
@@ -1132,31 +2810,25 @@ const Schedule: React.FC = () => {
                 value={newEvent.title}
                 onChange={(e) => setNewEvent({ ...newEvent, title: e.target.value })}
                 required
-                placeholder="Practice, Game vs..."
+                placeholder={
+                  newEvent.type === 'game' 
+                    ? (newEvent.homeAway === 'home' ? 'vs. Team Name' : '@ Team Name')
+                    : 'Event title'
+                }
               />
-            </div>
-
-            <div className="form-group">
-              <label>Type</label>
-              <select
-                value={newEvent.type}
-                onChange={(e) => setNewEvent({ ...newEvent, type: e.target.value as any })}
-              >
-                <option value="practice">Practice</option>
-                <option value="game">Game</option>
-                <option value="other">Other</option>
-              </select>
             </div>
           </div>
 
           <div className="form-row">
             <div className="form-group">
               <label>Date</label>
-              <input
-                type="date"
-                value={newEvent.date}
-                onChange={(e) => setNewEvent({ ...newEvent, date: e.target.value })}
+              <DatePicker
+                selected={newEvent.date}
+                onChange={(date: any) => setNewEvent({ ...newEvent, date: date || new Date() })}
+                dateFormat="MMMM d, yyyy"
+                minDate={new Date()}
                 required
+                className="date-picker-input"
               />
             </div>
 
@@ -1192,89 +2864,171 @@ const Schedule: React.FC = () => {
             />
           </div>
 
-          <button type="submit" className="submit-button">Create Event</button>
+          <div className="form-group">
+            <label className="checkbox-label">
+              <input
+                type="checkbox"
+                checked={newEvent.isRepeating}
+                onChange={(e) => setNewEvent({ ...newEvent, isRepeating: e.target.checked })}
+              />
+              <span>Repeat this event</span>
+            </label>
+          </div>
+
+          {newEvent.isRepeating && (
+            <div className="repeat-options">
+              <div className="form-row">
+                <div className="form-group">
+                  <label>Repeat Frequency</label>
+                  <select
+                    value={newEvent.repeatFrequency}
+                    onChange={(e) => setNewEvent({ ...newEvent, repeatFrequency: e.target.value as any })}
+                  >
+                    <option value="daily">Daily</option>
+                    <option value="weekly">Weekly</option>
+                    <option value="biweekly">Every 2 Weeks</option>
+                    <option value="monthly">Monthly</option>
+                  </select>
+                </div>
+
+                <div className="form-group">
+                  <label>Repeat Until</label>
+                  <DatePicker
+                    selected={newEvent.repeatEndDate}
+                    onChange={(date: any) => setNewEvent({ ...newEvent, repeatEndDate: date })}
+                    dateFormat="MMMM d, yyyy"
+                    minDate={newEvent.date}
+                    placeholderText="Select end date"
+                    className="date-picker-input"
+                    isClearable
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
+          <button type="submit" className="submit-button">
+            {newEvent.isRepeating && newEvent.repeatEndDate 
+              ? `Create Repeating Events` 
+              : 'Create Event'}
+          </button>
         </form>
       )}
 
       {loading ? (
         <div className="loading-state">Loading schedule...</div>
-      ) : events.length === 0 ? (
+      ) : filteredEvents.length === 0 ? (
         <div className="empty-state">
           <span className="empty-icon">📅</span>
-          <p>No events scheduled yet</p>
+          <p>No {filter === 'all' ? '' : filter === 'practice' ? 'practice' : 'game'} events scheduled yet</p>
         </div>
       ) : (
-        <div className="events-calendar">
-          {events.map(event => {
-            const availability = availabilities[event.id];
-            const upcoming = isUpcoming(event.date);
-            const isAdmin = currentUser?.role === 'admin';
+        <>
+          <div className="events-calendar">
+            {currentEvents.map(event => {
+              const availability = availabilities[event.id];
+              const upcoming = isUpcoming(event.date);
+              const isAdmin = currentUser?.role === 'admin' || currentUser?.role === 'coach';
 
-            return (
-              <div 
-                key={event.id} 
-                className={`calendar-event ${event.type} ${!upcoming ? 'past' : ''} ${isAdmin ? 'clickable' : ''}`}
-                onClick={() => isAdmin && handleEventClick(event)}
-              >
-                <div className="event-left">
-                  <div className="event-date-badge">
-                    <span className="date-day">{event.date.getDate()}</span>
-                    <span className="date-month">
-                      {event.date.toLocaleDateString('en-US', { month: 'short' })}
-                    </span>
-                  </div>
-                </div>
-
-                <div className="event-center">
-                  <div className="event-type-tag">{event.type}</div>
-                  <h3>{event.title}</h3>
-                  <div className="event-info">
-                    <span>🕐 {formatDate(event.date)}</span>
-                    <span>📍 {event.location}</span>
-                  </div>
-                  {event.description && (
-                    <p className="event-desc">{event.description}</p>
-                  )}
-                </div>
-
-                {upcoming && !isAdmin && (
-                  <div className="event-right">
-                    <span className="availability-label">Your Availability</span>
-                    <div className="availability-buttons">
-                      <button
-                        className={`avail-btn available ${availability?.status === 'available' ? 'active' : ''}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleAvailability(event.id, 'available');
-                        }}
-                      >
-                        ✓ Available
-                      </button>
-                      <button
-                        className={`avail-btn maybe ${availability?.status === 'maybe' ? 'active' : ''}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleAvailability(event.id, 'maybe');
-                        }}
-                      >
-                        ? Maybe
-                      </button>
-                      <button
-                        className={`avail-btn unavailable ${availability?.status === 'unavailable' ? 'active' : ''}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleAvailability(event.id, 'unavailable');
-                        }}
-                      >
-                        ✕ Unavailable
-                      </button>
+              return (
+                <div 
+                  key={event.id} 
+                  className={`calendar-event ${event.type} ${!upcoming ? 'past' : ''} ${isAdmin ? 'clickable' : ''}`}
+                  onClick={() => isAdmin && handleEventClick(event)}
+                >
+                  <div className="event-left">
+                    <div className="event-date-badge">
+                      <span className="date-day">{event.date.getDate()}</span>
+                      <span className="date-month">
+                        {event.date.toLocaleDateString('en-US', { month: 'short' })}
+                      </span>
                     </div>
                   </div>
-                )}
+
+                  <div className="event-center">
+                    <div className="event-type-tag">{event.type}</div>
+                    <h3>{event.title}</h3>
+                    <div className="event-info">
+                      <span>🕐 {formatDate(event.date)}</span>
+                      <span>📍 {event.location}</span>
+                    </div>
+                    {event.description && (
+                      <p className="event-desc">{event.description}</p>
+                    )}
+                  </div>
+
+                  {upcoming && !isAdmin && (
+                    <div className="event-right">
+                      <span className="availability-label">Your Availability</span>
+                      <div className="availability-buttons">
+                        <button
+                          className={`avail-btn available ${availability?.status === 'available' ? 'active' : ''}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleAvailability(event.id, 'available');
+                          }}
+                        >
+                          ✓ Available
+                        </button>
+                        <button
+                          className={`avail-btn maybe ${availability?.status === 'maybe' ? 'active' : ''}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleAvailability(event.id, 'maybe');
+                          }}
+                        >
+                          ? Maybe
+                        </button>
+                        <button
+                          className={`avail-btn unavailable ${availability?.status === 'unavailable' ? 'active' : ''}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleAvailability(event.id, 'unavailable');
+                          }}
+                        >
+                          ✕ Unavailable
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Pagination */}
+          {totalPages > 1 && (
+            <div className="pagination">
+              <button
+                onClick={() => paginate(currentPage - 1)}
+                disabled={currentPage === 1}
+                className="pagination-button"
+              >
+                ← Previous
+              </button>
+              
+              <div className="pagination-numbers">
+                {Array.from({ length: totalPages }, (_, i) => i + 1).map(number => (
+                  <button
+                    key={number}
+                    onClick={() => paginate(number)}
+                    className={`pagination-number ${currentPage === number ? 'active' : ''}`}
+                  >
+                    {number}
+                  </button>
+                ))}
               </div>
-            );
-          })}
-        </div>
+
+              <button
+                onClick={() => paginate(currentPage + 1)}
+                disabled={currentPage === totalPages}
+                className="pagination-button"
+              >
+                Next →
+              </button>
+            </div>
+          )}
+        </>
       )}
 
       {/* Event Detail Modal */}
@@ -1283,11 +3037,21 @@ const Schedule: React.FC = () => {
           <div className="modal-content event-detail-modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <h2>{selectedEvent.title}</h2>
-              <button className="modal-close" onClick={() => setShowEventDetail(false)}>✕</button>
+              <div className="modal-header-actions">
+                {!isEditingEvent && !showReportScore && (
+                  <button 
+                    className="edit-event-button-header"
+                    onClick={() => setIsEditingEvent(true)}
+                  >
+                    ✏️ Edit Event
+                  </button>
+                )}
+                <button className="modal-close" onClick={() => setShowEventDetail(false)}>✕</button>
+              </div>
             </div>
 
             <div className="modal-body">
-              {!isEditingEvent ? (
+              {!isEditingEvent && !showReportScore ? (
                 <>
                   <div className="event-detail-section">
                     <h3>Event Details</h3>
@@ -1313,6 +3077,26 @@ const Schedule: React.FC = () => {
                     </div>
                   </div>
 
+                  {/* Game Result Display */}
+                  {selectedEvent.type === 'game' && selectedEvent.gameResult && (
+                    <div className="event-detail-section">
+                      <h3>Game Result</h3>
+                      <div className="game-result-display">
+                        <div className={`result-badge result-${selectedEvent.gameResult}`}>
+                          {selectedEvent.gameResult === 'win' ? '🏆 WIN' : 
+                          selectedEvent.gameResult === 'loss' ? '❌ LOSS' : 
+                          '🤝 TIE'}
+                        </div>
+                        <div className="score-display">
+                          <span className="score-large">{selectedEvent.teamScore}</span>
+                          <span className="score-separator">-</span>
+                          <span className="score-large">{selectedEvent.opponentScore}</span>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Availability section */}
                   <div className="event-detail-section">
                     <h3>Player Availability</h3>
                     {(() => {
@@ -1389,18 +3173,134 @@ const Schedule: React.FC = () => {
                     })()}
                   </div>
 
-                  <div className="modal-actions">
+                  {/* Show Report Score button for games that have passed */}
+                  {selectedEvent.type === 'game' && 
+                  selectedEvent.date < new Date() && 
+                  !selectedEvent.gameResult && (
+                    <div className="modal-actions">
+                      <button 
+                        className="report-score-button"
+                        onClick={() => setShowReportScore(true)}
+                      >
+                        📊 Report Score
+                      </button>
+                    </div>
+                  )}
+                </>
+              ) : showReportScore ? (
+                <form onSubmit={handleReportScore} className="report-score-form">
+                  <h3>Report Game Result</h3>
+                  
+                  <div className="form-group">
+                    <label>Result</label>
+                    <div className="result-buttons">
+                      <button
+                        type="button"
+                        className={`result-option ${scoreData.result === 'win' ? 'active win' : ''}`}
+                        onClick={() => setScoreData({ ...scoreData, result: 'win' })}
+                      >
+                        🏆 Win
+                      </button>
+                      <button
+                        type="button"
+                        className={`result-option ${scoreData.result === 'loss' ? 'active loss' : ''}`}
+                        onClick={() => setScoreData({ ...scoreData, result: 'loss' })}
+                      >
+                        ❌ Loss
+                      </button>
+                      <button
+                        type="button"
+                        className={`result-option ${scoreData.result === 'tie' ? 'active tie' : ''}`}
+                        onClick={() => setScoreData({ ...scoreData, result: 'tie' })}
+                      >
+                        🤝 Tie
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="form-row">
+                    <div className="form-group">
+                      <label>Your Team's Score</label>
+                      <input
+                        type="number"
+                        min="0"
+                        value={scoreData.teamScore}
+                        onChange={(e) => setScoreData({ ...scoreData, teamScore: e.target.value })}
+                        required
+                        placeholder="0"
+                      />
+                    </div>
+
+                    <div className="form-group">
+                      <label>Opponent's Score</label>
+                      <input
+                        type="number"
+                        min="0"
+                        value={scoreData.opponentScore}
+                        onChange={(e) => setScoreData({ ...scoreData, opponentScore: e.target.value })}
+                        required
+                        placeholder="0"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="form-actions">
                     <button 
-                      className="edit-event-button"
-                      onClick={() => setIsEditingEvent(true)}
+                      type="button" 
+                      onClick={() => setShowReportScore(false)}
+                      className="cancel-button"
                     >
-                      ✏️ Edit Event
+                      Cancel
+                    </button>
+                    <button type="submit" className="submit-button">
+                      Submit Result
                     </button>
                   </div>
-                </>
+                </form>
               ) : (
                 <form onSubmit={handleUpdateEvent} className="edit-event-form">
                   <div className="form-row">
+                    <div className="form-group">
+                      <label>Type</label>
+                      <select
+                        value={editEvent.type}
+                        onChange={(e) => {
+                          const type = e.target.value as 'game' | 'practice' | 'other';
+                          const titleMap = {
+                            practice: 'Practice',
+                            game: editEvent.homeAway === 'home' ? 'vs. TBD' : '@ TBD',
+                            other: 'Event'
+                          };
+                          setEditEvent({ ...editEvent, type: type, title: titleMap[type] });
+                        }}
+                      >
+                        <option value="practice">Practice</option>
+                        <option value="game">Game</option>
+                        <option value="other">Other</option>
+                      </select>
+                    </div>
+
+                    {editEvent.type === 'game' && (
+                      <div className="form-group">
+                        <label>Home/Away</label>
+                        <select
+                          value={editEvent.homeAway}
+                          onChange={(e) => {
+                            const homeAway = e.target.value as 'home' | 'away';
+                            const title = homeAway === 'home' ? 'vs. TBD' : '@ TBD';
+                            setEditEvent({ 
+                              ...editEvent, 
+                              homeAway: homeAway,
+                              title: editEvent.type === 'game' ? title : editEvent.title
+                            });
+                          }}
+                        >
+                          <option value="home">Home</option>
+                          <option value="away">Away</option>
+                        </select>
+                      </div>
+                    )}
+
                     <div className="form-group">
                       <label>Event Title</label>
                       <input
@@ -1408,19 +3308,12 @@ const Schedule: React.FC = () => {
                         value={editEvent.title}
                         onChange={(e) => setEditEvent({ ...editEvent, title: e.target.value })}
                         required
+                        placeholder={
+                          editEvent.type === 'game' 
+                            ? (editEvent.homeAway === 'home' ? 'vs. Team Name' : '@ Team Name')
+                            : 'Event title'
+                        }
                       />
-                    </div>
-
-                    <div className="form-group">
-                      <label>Type</label>
-                      <select
-                        value={editEvent.type}
-                        onChange={(e) => setEditEvent({ ...editEvent, type: e.target.value as any })}
-                      >
-                        <option value="practice">Practice</option>
-                        <option value="game">Game</option>
-                        <option value="other">Other</option>
-                      </select>
                     </div>
                   </div>
 
@@ -1491,45 +3384,122 @@ const Schedule: React.FC = () => {
 // ROSTER COMPONENT
 // ============================================================================
 
-const Roster: React.FC = () => {
+const Roster: React.FC<{ teamId: string }> = ({ teamId }) => {
   const { currentUser } = useAuth();
-  const [users, setUsers] = useState<User[]>([]);
+  const [teamMembers, setTeamMembers] = useState<(User & { teamRole: UserRole; memberId: string })[]>([]);
   const [loading, setLoading] = useState(true);
+  const [editingMemberId, setEditingMemberId] = useState<string | null>(null);
+  const [editData, setEditData] = useState({
+    jerseyNumber: '',
+    position: ''
+  });
 
   useEffect(() => {
     fetchRoster();
-  }, [currentUser]);
+  }, [currentUser, teamId]);
 
   const fetchRoster = async () => {
-    if (!currentUser) return;
+    if (!teamId) return;
 
     try {
-      const usersRef = collection(db, 'users');
-      const usersQuery = query(
-        usersRef,
-        where('teamId', '==', currentUser.teamId)
+      const teamMembersRef = collection(db, 'team_members');
+      const membersQuery = query(
+        teamMembersRef,
+        where('teamId', '==', teamId)
       );
 
-      const usersSnapshot = await getDocs(usersQuery);
-      const usersList = usersSnapshot.docs.map(doc => doc.data() as User);
+      const membersSnapshot = await getDocs(membersQuery);
+      
+      if (membersSnapshot.empty) {
+        console.log('No team members found for this team');
+        setTeamMembers([]);
+        setLoading(false);
+        return;
+      }
 
-      setUsers(usersList);
+      const memberData = membersSnapshot.docs.map(doc => {
+        const data = doc.data();
+        return {
+          memberId: doc.id,
+          userId: data.userId,
+          teamRole: data.role as UserRole,
+          // Only include jersey/position if they exist in this team's data
+          jerseyNumber: data.jerseyNumber || undefined,
+          position: data.position || undefined
+        };
+      });
+
+      const userPromises = memberData.map(member => 
+        getDoc(doc(db, 'users', member.userId))
+      );
+      
+      const userDocs = await Promise.all(userPromises);
+      
+      const members = userDocs
+        .map((userDoc, index) => {
+          if (userDoc.exists()) {
+            const userData = userDoc.data() as User;
+            return {
+              ...userData,
+              memberId: memberData[index].memberId,
+              teamRole: memberData[index].teamRole,
+              // Use team-specific data only
+              jerseyNumber: memberData[index].jerseyNumber,
+              position: memberData[index].position
+            };
+          }
+          return null;
+        })
+        .filter(member => member !== null) as (User & { teamRole: UserRole; memberId: string })[];
+
+      setTeamMembers(members);
     } catch (error) {
       console.error('Error fetching roster:', error);
+      setTeamMembers([]);
     } finally {
       setLoading(false);
     }
   };
 
-  const groupUsersByRole = () => {
-    const admins = users.filter(u => u.role === 'admin');
-    const parents = users.filter(u => u.role === 'parent');
-    const players = users.filter(u => u.role === 'player');
-
-    return { admins, parents, players };
+  const handleEditClick = (member: User & { teamRole: UserRole; memberId: string }) => {
+    setEditingMemberId(member.memberId);
+    setEditData({
+      jerseyNumber: member.jerseyNumber || '',
+      position: member.position || ''
+    });
   };
 
-  const { admins, parents, players } = groupUsersByRole();
+  const handleSaveEdit = async (memberId: string) => {
+    try {
+      await updateDoc(doc(db, 'team_members', memberId), {
+        jerseyNumber: editData.jerseyNumber,
+        position: editData.position
+      });
+
+      setEditingMemberId(null);
+      fetchRoster();
+    } catch (error) {
+      console.error('Error updating player info:', error);
+      alert('Failed to update player information.');
+    }
+  };
+
+  const handleCancelEdit = () => {
+    setEditingMemberId(null);
+    setEditData({ jerseyNumber: '', position: '' });
+  };
+
+  const groupUsersByRole = () => {
+    const coaches = teamMembers.filter(u => u.teamRole === 'admin' || u.teamRole === 'coach');
+    const parents = teamMembers.filter(u => u.teamRole === 'parent');
+    const players = teamMembers.filter(u => u.teamRole === 'player');
+
+    return { coaches, parents, players };
+  };
+
+  const { coaches, parents, players } = groupUsersByRole();
+
+  const canEdit = currentUser?.role === 'admin' || currentUser?.role === 'coach';
 
   return (
     <div className="roster-container">
@@ -1541,31 +3511,27 @@ const Roster: React.FC = () => {
         <div className="loading-state">Loading roster...</div>
       ) : (
         <div className="roster-sections">
-          <div className="roster-section">
-            <h2 className="section-title">
-              <span className="section-icon">🏆</span>
-              Coaches & Admins
-              <span className="count-badge">{admins.length}</span>
-            </h2>
-            {admins.length === 0 ? (
-              <div className="empty-state">
-                <p>No coaches/admins yet</p>
-              </div>
-            ) : (
+          {coaches.length > 0 && (
+            <div className="roster-section">
+              <h2 className="section-title">
+                <span className="section-icon">🏆</span>
+                Coaches & Staff
+                <span className="count-badge">{coaches.length}</span>
+              </h2>
               <div className="roster-grid">
-                {admins.map(admin => (
-                  <div key={admin.uid} className="roster-card admin-card">
-                    <div className="card-avatar">{admin.displayName.charAt(0)}</div>
+                {coaches.map(coach => (
+                  <div key={coach.uid} className="roster-card admin-card">
+                    <div className="card-avatar">{coach.displayName.charAt(0)}</div>
                     <div className="card-info">
-                      <h3>{admin.displayName}</h3>
-                      <span className="card-role">Coach/Admin</span>
-                      <span className="card-email">{admin.email}</span>
+                      <h3>{coach.displayName}</h3>
+                      <span className="card-role">{coach.teamRole === 'admin' ? 'Admin' : 'Coach'}</span>
+                      <span className="card-email">{coach.email}</span>
                     </div>
                   </div>
                 ))}
               </div>
-            )}
-          </div>
+            </div>
+          )}
 
           <div className="roster-section">
             <h2 className="section-title">
@@ -1581,19 +3547,70 @@ const Roster: React.FC = () => {
               <div className="roster-grid">
                 {players.map(player => (
                   <div key={player.uid} className="roster-card player-card">
-                    <div className="card-avatar player-avatar">
-                      {player.jerseyNumber || player.displayName.charAt(0)}
-                    </div>
-                    <div className="card-info">
-                      <h3>{player.displayName}</h3>
-                      {player.position && (
-                        <span className="card-position">{player.position}</span>
-                      )}
-                      {player.jerseyNumber && (
-                        <span className="card-number">#{player.jerseyNumber}</span>
-                      )}
-                      <span className="card-email">{player.email}</span>
-                    </div>
+                    {editingMemberId === player.memberId ? (
+                      <div className="edit-player-form">
+                        <div className="card-avatar player-avatar">
+                          {player.displayName.charAt(0)}
+                        </div>
+                        <div className="card-info">
+                          <h3>{player.displayName}</h3>
+                          <div className="edit-fields">
+                            <input
+                              type="text"
+                              value={editData.jerseyNumber}
+                              onChange={(e) => setEditData({ ...editData, jerseyNumber: e.target.value })}
+                              placeholder="Jersey #"
+                              className="edit-input small"
+                            />
+                            <input
+                              type="text"
+                              value={editData.position}
+                              onChange={(e) => setEditData({ ...editData, position: e.target.value })}
+                              placeholder="Position"
+                              className="edit-input"
+                            />
+                          </div>
+                          <div className="edit-actions">
+                            <button 
+                              className="save-edit-btn"
+                              onClick={() => handleSaveEdit(player.memberId)}
+                            >
+                              ✓ Save
+                            </button>
+                            <button 
+                              className="cancel-edit-btn"
+                              onClick={handleCancelEdit}
+                            >
+                              ✕ Cancel
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="card-avatar player-avatar">
+                          {player.jerseyNumber || player.displayName.charAt(0)}
+                        </div>
+                        <div className="card-info">
+                          <h3>{player.displayName}</h3>
+                          {player.position && (
+                            <span className="card-position">{player.position}</span>
+                          )}
+                          {player.jerseyNumber && (
+                            <span className="card-number">#{player.jerseyNumber}</span>
+                          )}
+                          <span className="card-email">{player.email}</span>
+                          {canEdit && (
+                            <button 
+                              className="edit-player-btn"
+                              onClick={() => handleEditClick(player)}
+                            >
+                              ✏️ Edit
+                            </button>
+                          )}
+                        </div>
+                      </>
+                    )}
                   </div>
                 ))}
               </div>
@@ -1635,7 +3652,7 @@ const Roster: React.FC = () => {
 // MESSAGES COMPONENT
 // ============================================================================
 
-const Messages: React.FC = () => {
+const Messages: React.FC<{ teamId: string }> = ({ teamId }) => {
   const { currentUser } = useAuth();
   const [messages, setMessages] = useState<Message[]>([]);
   const [selectedMessage, setSelectedMessage] = useState<Message | null>(null);
@@ -1643,6 +3660,10 @@ const Messages: React.FC = () => {
   const [teamUsers, setTeamUsers] = useState<User[]>([]);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<'inbox' | 'sent'>('inbox');
+
+  // Recipient search state
+  const [recipientSearch, setRecipientSearch] = useState('');
+  const [showRecipientDropdown, setShowRecipientDropdown] = useState(false);
 
   const [newMessage, setNewMessage] = useState({
     subject: '',
@@ -1653,16 +3674,16 @@ const Messages: React.FC = () => {
   useEffect(() => {
     fetchMessages();
     fetchTeamUsers();
-  }, [currentUser]);
+  }, [currentUser, teamId]);
 
   const fetchMessages = async () => {
-    if (!currentUser) return;
+    if (!currentUser || !teamId) return;
 
     try {
       const messagesRef = collection(db, 'messages');
       const q = query(
         messagesRef,
-        where('teamId', '==', currentUser.teamId),
+        where('teamId', '==', teamId),
         orderBy('createdAt', 'desc')
       );
 
@@ -1687,19 +3708,40 @@ const Messages: React.FC = () => {
   };
 
   const fetchTeamUsers = async () => {
-    if (!currentUser) return;
+    if (!currentUser || !teamId) return;
 
     try {
-      const usersRef = collection(db, 'users');
-      const q = query(
-        usersRef,
-        where('teamId', '==', currentUser.teamId)
+      const teamMembersRef = collection(db, 'team_members');
+      const membersQuery = query(
+        teamMembersRef,
+        where('teamId', '==', teamId)
       );
 
-      const snapshot = await getDocs(q);
-      const users = snapshot.docs
-        .map(doc => ({ ...doc.data() } as User))
-        .filter(u => u.uid !== currentUser.uid);
+      const membersSnapshot = await getDocs(membersQuery);
+      const memberData = membersSnapshot.docs.map(doc => ({
+        userId: doc.data().userId,
+        teamRole: doc.data().role as UserRole
+      }));
+
+      const userPromises = memberData
+        .filter(member => member.userId !== currentUser.uid)
+        .map(member => getDoc(doc(db, 'users', member.userId)));
+      
+      const userDocs = await Promise.all(userPromises);
+      
+      const users = userDocs
+        .map((userDoc) => {
+          if (userDoc.exists()) {
+            const userData = userDoc.data() as User;
+            const memberInfo = memberData.find(m => m.userId === userData.uid);
+            return {
+              ...userData,
+              displayRole: memberInfo?.teamRole || userData.role
+            };
+          }
+          return null;
+        })
+        .filter(user => user !== null) as any[];
 
       setTeamUsers(users);
     } catch (error) {
@@ -1732,12 +3774,13 @@ const Messages: React.FC = () => {
         senderId: currentUser.uid,
         senderName: currentUser.displayName,
         recipientIds: newMessage.recipientIds,
-        teamId: currentUser.teamId,
+        teamId: teamId,
         createdAt: Timestamp.now(),
         read: readStatus
       });
 
       setNewMessage({ subject: '', content: '', recipientIds: [] });
+      setRecipientSearch('');
       setShowCompose(false);
       await fetchMessages();
     } catch (error) {
@@ -1768,12 +3811,21 @@ const Messages: React.FC = () => {
     }
   };
 
-  const toggleRecipient = (userId: string) => {
+  const addRecipient = (userId: string) => {
+    if (!newMessage.recipientIds.includes(userId)) {
+      setNewMessage(prev => ({
+        ...prev,
+        recipientIds: [...prev.recipientIds, userId]
+      }));
+    }
+    setRecipientSearch('');
+    setShowRecipientDropdown(false);
+  };
+
+  const removeRecipient = (userId: string) => {
     setNewMessage(prev => ({
       ...prev,
-      recipientIds: prev.recipientIds.includes(userId)
-        ? prev.recipientIds.filter(id => id !== userId)
-        : [...prev.recipientIds, userId]
+      recipientIds: prev.recipientIds.filter(id => id !== userId)
     }));
   };
 
@@ -1782,7 +3834,44 @@ const Messages: React.FC = () => {
       ...prev,
       recipientIds: teamUsers.map(u => u.uid)
     }));
+    setRecipientSearch('');
+    setShowRecipientDropdown(false);
   };
+
+  const getSelectedUsers = () => {
+    return teamUsers.filter(u => newMessage.recipientIds.includes(u.uid));
+  };
+
+  const getFilteredUsers = () => {
+    if (!recipientSearch) return teamUsers;
+    
+    const searchLower = recipientSearch.toLowerCase();
+    return teamUsers.filter(u => 
+      u.displayName.toLowerCase().includes(searchLower) ||
+      u.email.toLowerCase().includes(searchLower) ||
+      (u as any).displayRole.toLowerCase().includes(searchLower)
+    );
+  };
+
+  // Add this helper function near the top of the Messages component, after the state declarations
+  const getRecipientNames = (recipientIds: string[], expanded: boolean = false) => {
+    const recipients = recipientIds
+      .map(id => teamUsers.find(u => u.uid === id)?.displayName)
+      .filter(Boolean);
+    
+    if (recipients.length === 0) return 'Unknown recipients';
+    
+    if (!expanded && recipients.length > 3) {
+      const shown = recipients.slice(0, 3).join(', ');
+      const remaining = recipients.length - 3;
+      return `${shown} +${remaining} more`;
+    }
+    
+    return recipients.join(', ');
+  };
+
+  // Add state for expanded recipients
+  const [expandedMessageId, setExpandedMessageId] = useState<string | null>(null);
 
   const isUnread = (message: Message) => {
     return message.recipientIds.includes(currentUser!.uid) && 
@@ -1804,13 +3893,10 @@ const Messages: React.FC = () => {
     return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
   };
 
-  // Filter messages based on active tab
   const inboxMessages = messages.filter(msg => msg.recipientIds.includes(currentUser!.uid));
   const sentMessages = messages.filter(msg => msg.senderId === currentUser!.uid);
   
   const displayMessages = activeTab === 'inbox' ? inboxMessages : sentMessages;
-
-  // Count unread messages
   const unreadCount = inboxMessages.filter(msg => isUnread(msg)).length;
 
   return (
@@ -1874,7 +3960,7 @@ const Messages: React.FC = () => {
                   <span className="message-sender">
                     {activeTab === 'inbox' 
                       ? message.senderName
-                      : `To: ${message.recipientIds.length} recipient${message.recipientIds.length !== 1 ? 's' : ''}`
+                      : getRecipientNames(message.recipientIds, false)
                     }
                   </span>
                   <span className="message-time">{formatDate(message.createdAt)}</span>
@@ -1898,33 +3984,93 @@ const Messages: React.FC = () => {
             <h2>New Message</h2>
             <form onSubmit={handleSendMessage} className="compose-form">
               <div className="form-group">
-                <label>Recipients</label>
-                <div className="recipients-controls">
-                  <button
-                    type="button"
-                    onClick={selectAllRecipients}
-                    className="select-all-button"
-                  >
-                    Select All
-                  </button>
-                  <span className="selected-count">
-                    {newMessage.recipientIds.length} selected
-                  </span>
-                </div>
-                <div className="recipients-list">
-                  {teamUsers.map(user => (
-                    <label key={user.uid} className="recipient-checkbox">
-                      <input
-                        type="checkbox"
-                        checked={newMessage.recipientIds.includes(user.uid)}
-                        onChange={() => toggleRecipient(user.uid)}
-                      />
-                      <span className="recipient-name">
-                        {user.displayName}
-                        <span className="recipient-role">{user.role}</span>
-                      </span>
-                    </label>
+                <label>To:</label>
+                
+                {/* Selected Recipients Pills */}
+                <div className="recipients-pills-container">
+                  {getSelectedUsers().map(user => (
+                    <div key={user.uid} className="recipient-pill">
+                      <span className="recipient-pill-name">{user.displayName}</span>
+                      <button
+                        type="button"
+                        className="recipient-pill-remove"
+                        onClick={() => removeRecipient(user.uid)}
+                      >
+                        ✕
+                      </button>
+                    </div>
                   ))}
+                  
+                  {/* Search Input */}
+                  <div className="recipient-search-wrapper">
+                    <input
+                      type="text"
+                      className="recipient-search-input"
+                      placeholder={newMessage.recipientIds.length === 0 ? "Search team members..." : ""}
+                      value={recipientSearch}
+                      onChange={(e) => {
+                        setRecipientSearch(e.target.value);
+                        setShowRecipientDropdown(true);
+                      }}
+                      onFocus={() => setShowRecipientDropdown(true)}
+                    />
+                    
+                    {/* Dropdown with search results */}
+                    {showRecipientDropdown && (
+                      <div className="recipient-dropdown">
+                        <div className="recipient-dropdown-header">
+                          <button
+                            type="button"
+                            className="select-all-button-dropdown"
+                            onClick={selectAllRecipients}
+                          >
+                            Select All ({teamUsers.length})
+                          </button>
+                          <button
+                            type="button"
+                            className="close-dropdown-button"
+                            onClick={() => setShowRecipientDropdown(false)}
+                          >
+                            ✕
+                          </button>
+                        </div>
+                        
+                        <div className="recipient-dropdown-list">
+                          {getFilteredUsers().length === 0 ? (
+                            <div className="recipient-dropdown-empty">
+                              No team members found
+                            </div>
+                          ) : (
+                            getFilteredUsers().map(user => {
+                              const isSelected = newMessage.recipientIds.includes(user.uid);
+                              return (
+                                <div
+                                  key={user.uid}
+                                  className={`recipient-dropdown-item ${isSelected ? 'selected' : ''}`}
+                                  onClick={() => !isSelected && addRecipient(user.uid)}
+                                >
+                                  <div className="recipient-dropdown-avatar">
+                                    {user.displayName.charAt(0)}
+                                  </div>
+                                  <div className="recipient-dropdown-info">
+                                    <span className="recipient-dropdown-name">
+                                      {user.displayName}
+                                    </span>
+                                    <span className="recipient-dropdown-role">
+                                      {(user as any).displayRole} • {user.email}
+                                    </span>
+                                  </div>
+                                  {isSelected && (
+                                    <span className="recipient-dropdown-check">✓</span>
+                                  )}
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
 
@@ -1953,7 +4099,11 @@ const Messages: React.FC = () => {
               <div className="form-actions">
                 <button 
                   type="button" 
-                  onClick={() => setShowCompose(false)}
+                  onClick={() => {
+                    setShowCompose(false);
+                    setNewMessage({ subject: '', content: '', recipientIds: [] });
+                    setRecipientSearch('');
+                  }}
                   className="cancel-button"
                 >
                   Cancel
@@ -1974,10 +4124,30 @@ const Messages: React.FC = () => {
               <h2>{selectedMessage.subject}</h2>
               <div className="message-meta">
                 <span className="message-from">
-                  {activeTab === 'inbox' 
-                    ? `From: ${selectedMessage.senderName}`
-                    : `To: ${selectedMessage.recipientIds.length} recipient${selectedMessage.recipientIds.length !== 1 ? 's' : ''}`
-                  }
+                  {activeTab === 'inbox' ? (
+                    `From: ${selectedMessage.senderName}`
+                  ) : (
+                    <div className="message-recipients-container">
+                      <span className="message-label">To: </span>
+                      <span className="message-recipients">
+                        {getRecipientNames(
+                          selectedMessage.recipientIds, 
+                          expandedMessageId === selectedMessage.id
+                        )}
+                      </span>
+                      {selectedMessage.recipientIds.length > 3 && (
+                        <button
+                          type="button"
+                          className="show-more-button"
+                          onClick={() => setExpandedMessageId(
+                            expandedMessageId === selectedMessage.id ? null : selectedMessage.id
+                          )}
+                        >
+                          {expandedMessageId === selectedMessage.id ? 'Show less' : 'Show more'}
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </span>
                 <span className="message-date">
                   {selectedMessage.createdAt.toLocaleString('en-US', {
@@ -2012,12 +4182,24 @@ const Messages: React.FC = () => {
 const AppContent: React.FC = () => {
   const { currentUser, logout } = useAuth();
   const [currentPage, setCurrentPage] = useState('home');
+  const [selectedTeamId, setSelectedTeamId] = useState<string | null>(null);
+  const [showProfile, setShowProfile] = useState(false);
 
   if (!currentUser) {
     return <Login />;
   }
 
+  if (!selectedTeamId) {
+    return <TeamSelector onTeamSelect={setSelectedTeamId} />;
+  }
+
+  const handleBackToTeams = () => {
+    setSelectedTeamId(null);
+    setCurrentPage('home');
+  };
+
   const getPageTitle = () => {
+    if (showProfile) return 'Profile';
     switch (currentPage) {
       case 'home':
         return 'Home';
@@ -2027,6 +4209,8 @@ const AppContent: React.FC = () => {
         return 'Roster';
       case 'messages':
         return 'Messages';
+      case 'teams':
+        return 'Teams';
       default:
         return 'Home';
     }
@@ -2034,22 +4218,28 @@ const AppContent: React.FC = () => {
 
   const handleNavigate = (page: string) => {
     setCurrentPage(page);
-    // Scroll to top when navigating
+    setShowProfile(false);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const renderPage = () => {
+    if (showProfile) {
+      return <Profile onClose={() => setShowProfile(false)} teamId={selectedTeamId} />;
+    }
+
     switch (currentPage) {
       case 'home':
-        return <Home />;
+        return <Home teamId={selectedTeamId} />;
       case 'schedule':
-        return <Schedule />;
+        return <Schedule teamId={selectedTeamId} />;
       case 'roster':
-        return <Roster />;
+        return <Roster teamId={selectedTeamId} />;
       case 'messages':
-        return <Messages />;
+        return <Messages teamId={selectedTeamId} />;
+      case 'teams':
+        return currentUser?.role === 'admin' ? <TeamsRecords /> : <Home teamId={selectedTeamId} />;
       default:
-        return <Home />;
+        return <Home teamId={selectedTeamId} />;
     }
   };
 
@@ -2057,13 +4247,22 @@ const AppContent: React.FC = () => {
     <div className="app-layout">
       <div className="mobile-header">
         <div className="mobile-header-left">
+          <button onClick={handleBackToTeams} className="back-to-teams-btn">
+            ←
+          </button>
           <span className="mobile-header-title">{getPageTitle()}</span>
         </div>
         <button onClick={logout} className="mobile-logout-btn">
           Sign Out
         </button>
       </div>
-      <Navigation currentPage={currentPage} onNavigate={handleNavigate} />
+      <Navigation 
+        currentPage={showProfile ? 'profile' : currentPage}
+        onNavigate={handleNavigate}
+        onBackToTeams={handleBackToTeams}
+        onProfileClick={() => setShowProfile(true)}
+        teamId={selectedTeamId}
+      />
       <main className="app-main">
         {renderPage()}
       </main>
