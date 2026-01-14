@@ -2566,6 +2566,85 @@ body {
   line-height: 1.6;
 }
 
+.invite-player-button {
+  background: var(--primary);
+  color: white;
+  border: none;
+  padding: 10px 20px;
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.invite-player-button:hover {
+  background: var(--primary-dark);
+  transform: translateY(-1px);
+}
+
+.invite-modal {
+  max-width: 600px;
+  max-height: 90vh;
+  overflow-y: auto;
+}
+
+.invite-form {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.form-section {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 16px;
+  background: var(--gray-50);
+  border-radius: 8px;
+}
+
+.form-section h3 {
+  margin: 0;
+  font-size: 16px;
+  color: var(--text-primary);
+}
+
+.parent-email-row {
+  display: flex;
+  gap: 12px;
+  align-items: flex-end;
+}
+
+.remove-parent-btn {
+  background: var(--red);
+  color: white;
+  border: none;
+  padding: 8px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 16px;
+  height: 40px;
+  flex-shrink: 0;
+}
+
+.add-parent-btn {
+  background: var(--gray-100);
+  color: var(--text-primary);
+  border: 1px dashed var(--gray-300);
+  padding: 10px 16px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 500;
+  transition: all 0.2s;
+}
+
+.add-parent-btn:hover {
+  background: var(--gray-200);
+  border-color: var(--gray-400);
+}
+
 /* Responsive */
 @media (max-width: 768px) {
   .edit-player-form {

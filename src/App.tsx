@@ -55,7 +55,8 @@ interface User {
   // Player-specific fields (only if role is 'player')
   jerseyNumber?: string;
   position?: string;
-  parentIds?: string[]; // array of user UIDs who are parents
+  linkedPlayerIds?: string[]; // For parents
+  linkedParentIds?: string[]; // For players
 }
 
 interface Event {
@@ -85,6 +86,18 @@ interface Availability {
   playerId?: string;
   status: 'available' | 'unavailable' | 'maybe';
   updatedAt: Date;
+}
+
+interface Invitation {
+  id: string;
+  teamId: string;
+  playerEmail: string;
+  parentEmails: string[];
+  invitedBy: string;
+  invitedAt: Date;
+  status: 'pending' | 'accepted' | 'expired';
+  playerJerseyNumber?: string;
+  playerPosition?: string;
 }
 
 interface Message {
@@ -221,6 +234,17 @@ const Login: React.FC = () => {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
+  const [inviteId, setInviteId] = useState<string | null>(null);
+
+  useEffect(() => {
+    // Check for invite parameter in URL
+    const params = new URLSearchParams(window.location.search);
+    const invite = params.get('invite');
+    if (invite) {
+      setInviteId(invite);
+    }
+  }, []);
+
   const { login, signup } = useAuth();
 
   const handleSubmit = async (e: FormEvent) => {
@@ -234,10 +258,121 @@ const Login: React.FC = () => {
       } else {
         await login(email, password);
       }
+
+      // After successful signup/login, process invitation
+      if (inviteId) {
+        await processInvitation(inviteId);
+      }
     } catch (err: any) {
       setError(err.message || 'Authentication failed');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const processInvitation = async (invitationId: string) => {
+    try {
+      const inviteDoc = await getDoc(doc(db, 'invitations', invitationId));
+      
+      if (!inviteDoc.exists()) {
+        console.error('Invitation not found');
+        return;
+      }
+
+      const inviteData = inviteDoc.data();
+      const currentUserEmail = email.toLowerCase().trim();
+
+      // Determine if user is player or parent
+      const isPlayer = inviteData.playerEmail === currentUserEmail;
+      const isParent = inviteData.parentEmails.includes(currentUserEmail);
+
+      if (!isPlayer && !isParent) {
+        console.error('Email does not match invitation');
+        return;
+      }
+
+      // Get the current user
+      const userQuery = query(
+        collection(db, 'users'),
+        where('email', '==', currentUserEmail)
+      );
+      const userSnapshot = await getDocs(userQuery);
+      
+      if (userSnapshot.empty) return;
+      
+      const currentUser = userSnapshot.docs[0];
+      const userId = currentUser.id;
+
+      if (isPlayer) {
+        // Add player to team
+        const memberData: any = {
+          teamId: inviteData.teamId,
+          userId: userId,
+          role: 'player',
+          joinedAt: Timestamp.now()
+        };
+
+        if (inviteData.playerJerseyNumber) {
+          memberData.jerseyNumber = inviteData.playerJerseyNumber;
+        }
+        if (inviteData.playerPosition) {
+          memberData.position = inviteData.playerPosition;
+        }
+
+        await addDoc(collection(db, 'team_members'), memberData);
+
+        // Update user's teamIds
+        await updateDoc(doc(db, 'users', userId), {
+          teamIds: [...(currentUser.data().teamIds || []), inviteData.teamId]
+        });
+
+        // Link parents (will be done when parents accept)
+        // Store player ID in invitation for parent linking
+        await updateDoc(doc(db, 'invitations', invitationId), {
+          playerId: userId
+        });
+      }
+
+      if (isParent) {
+        // Add parent to team
+        await addDoc(collection(db, 'team_members'), {
+          teamId: inviteData.teamId,
+          userId: userId,
+          role: 'parent',
+          joinedAt: Timestamp.now()
+        });
+
+        // Update user's teamIds
+        await updateDoc(doc(db, 'users', userId), {
+          teamIds: [...(currentUser.data().teamIds || []), inviteData.teamId]
+        });
+
+        // Link to player if player has already joined
+        if (inviteData.playerId) {
+          // Add parent to player's linkedParentIds
+          const playerDoc = await getDoc(doc(db, 'users', inviteData.playerId));
+          if (playerDoc.exists()) {
+            await updateDoc(doc(db, 'users', inviteData.playerId), {
+              linkedParentIds: [...(playerDoc.data().linkedParentIds || []), userId]
+            });
+          }
+
+          // Add player to parent's linkedPlayerIds
+          await updateDoc(doc(db, 'users', userId), {
+            linkedPlayerIds: [...(currentUser.data().linkedPlayerIds || []), inviteData.playerId]
+          });
+        }
+      }
+
+      // Mark invitation as accepted
+      await updateDoc(doc(db, 'invitations', invitationId), {
+        status: 'accepted'
+      });
+
+      // Clear invite from URL
+      window.history.replaceState({}, document.title, window.location.pathname);
+    } catch (error) {
+      console.error('Error processing invitation:', error);
     }
   };
 
@@ -2666,6 +2801,7 @@ const Schedule: React.FC<{ teamId: string }> = ({ teamId }) => {
     try {
       const existing = availabilities[eventId];
 
+      // Update or create availability for current user
       if (existing) {
         await updateDoc(doc(db, 'availabilities', existing.id), {
           status,
@@ -2678,6 +2814,38 @@ const Schedule: React.FC<{ teamId: string }> = ({ teamId }) => {
           status,
           updatedAt: Timestamp.now()
         });
+      }
+
+      // If user is a parent, sync to linked players
+      if (currentUser.role === 'parent' && currentUser.linkedPlayerIds) {
+        for (const playerId of currentUser.linkedPlayerIds) {
+          // Find or create availability for player
+          const playerAvailRef = collection(db, 'availabilities');
+          const playerAvailQuery = query(
+            playerAvailRef,
+            where('eventId', '==', eventId),
+            where('userId', '==', playerId)
+          );
+          const playerAvailSnapshot = await getDocs(playerAvailQuery);
+
+          if (!playerAvailSnapshot.empty) {
+            const playerAvailDoc = playerAvailSnapshot.docs[0];
+            await updateDoc(playerAvailDoc.ref, {
+              status,
+              updatedAt: Timestamp.now(),
+              setByParent: true
+            });
+          } else {
+            await addDoc(collection(db, 'availabilities'), {
+              eventId,
+              userId: playerId,
+              playerId: playerId, // Add this to track it's for a player
+              status,
+              updatedAt: Timestamp.now(),
+              setByParent: true
+            });
+          }
+        }
       }
 
       fetchEvents();
@@ -3394,6 +3562,16 @@ const Roster: React.FC<{ teamId: string }> = ({ teamId }) => {
     position: ''
   });
 
+  const [showInviteModal, setShowInviteModal] = useState(false);
+  const [inviteData, setInviteData] = useState({
+    playerEmail: '',
+    parentEmails: [''],
+    jerseyNumber: '',
+    position: ''
+  });
+  const [inviteLoading, setInviteLoading] = useState(false);
+  const [inviteError, setInviteError] = useState('');
+
   useEffect(() => {
     fetchRoster();
   }, [currentUser, teamId]);
@@ -3497,6 +3675,117 @@ const Roster: React.FC<{ teamId: string }> = ({ teamId }) => {
     return { coaches, parents, players };
   };
 
+  // Add parent email field
+  const addParentEmailField = () => {
+    setInviteData(prev => ({
+      ...prev,
+      parentEmails: [...prev.parentEmails, '']
+    }));
+  };
+
+  const removeParentEmailField = (index: number) => {
+    setInviteData(prev => ({
+      ...prev,
+      parentEmails: prev.parentEmails.filter((_, i) => i !== index)
+    }));
+  };
+
+  const updateParentEmail = (index: number, value: string) => {
+    setInviteData(prev => ({
+      ...prev,
+      parentEmails: prev.parentEmails.map((email, i) => i === index ? value : email)
+    }));
+  };
+
+  const handleSendInvite = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!currentUser) return;
+
+    setInviteLoading(true);
+    setInviteError('');
+
+    try {
+      // Filter out empty parent emails
+      const validParentEmails = inviteData.parentEmails.filter(email => email.trim() !== '');
+
+      // Create invitation document
+      const invitationRef = await addDoc(collection(db, 'invitations'), {
+        teamId: teamId,
+        playerEmail: inviteData.playerEmail.toLowerCase().trim(),
+        parentEmails: validParentEmails.map(e => e.toLowerCase().trim()),
+        invitedBy: currentUser.uid,
+        invitedAt: Timestamp.now(),
+        status: 'pending',
+        playerJerseyNumber: inviteData.jerseyNumber || null,
+        playerPosition: inviteData.position || null
+      });
+
+      // Get team info for email
+      const teamDoc = await getDoc(doc(db, 'teams', teamId));
+      const teamName = teamDoc.exists() ? teamDoc.data().name : 'the team';
+
+      // Generate invite link with invitation ID
+      const inviteLink = `${window.location.origin}?invite=${invitationRef.id}`;
+
+      // Send emails (using EmailJS - you'll need to set this up)
+      await sendInviteEmail(
+        inviteData.playerEmail,
+        currentUser.displayName,
+        teamName,
+        inviteLink,
+        'player'
+      );
+
+      for (const parentEmail of validParentEmails) {
+        await sendInviteEmail(
+          parentEmail,
+          currentUser.displayName,
+          teamName,
+          inviteLink,
+          'parent'
+        );
+      }
+
+      // Reset form and close modal
+      setInviteData({
+        playerEmail: '',
+        parentEmails: [''],
+        jerseyNumber: '',
+        position: ''
+      });
+      setShowInviteModal(false);
+      alert('Invitations sent successfully!');
+    } catch (error) {
+      console.error('Error sending invite:', error);
+      setInviteError('Failed to send invite. Please try again.');
+    } finally {
+      setInviteLoading(false);
+    }
+  };
+
+  // Email sending function (using EmailJS)
+  const sendInviteEmail = async (
+    toEmail: string,
+    fromName: string,
+    teamName: string,
+    inviteLink: string,
+    role: 'player' | 'parent'
+  ) => {
+    // You'll need to set up EmailJS account and get these IDs
+    // Or use Firebase Cloud Functions with SendGrid/Mailgun
+    
+    const emailParams = {
+      to_email: toEmail,
+      from_name: fromName,
+      team_name: teamName,
+      invite_link: inviteLink,
+      role: role
+    };
+
+    // Using fetch to EmailJS API (replace with your service)
+    // For now, just log - you'll need to implement actual email service
+    console.log('Sending email to:', toEmail, emailParams);
+  };
   const { coaches, parents, players } = groupUsersByRole();
 
   const canEdit = currentUser?.role === 'admin' || currentUser?.role === 'coach';
@@ -3505,6 +3794,14 @@ const Roster: React.FC<{ teamId: string }> = ({ teamId }) => {
     <div className="roster-container">
       <div className="roster-header">
         <h1>Team Roster</h1>
+        {canEdit && (
+          <button 
+            className="invite-player-button"
+            onClick={() => setShowInviteModal(true)}
+          >
+            + Invite Player
+          </button>
+        )}
       </div>
 
       {loading ? (
@@ -3641,6 +3938,112 @@ const Roster: React.FC<{ teamId: string }> = ({ teamId }) => {
                 ))}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Invite Modal */}
+      {showInviteModal && (
+        <div className="modal-overlay" onClick={() => setShowInviteModal(false)}>
+          <div className="modal-content invite-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2>Invite Player & Parents</h2>
+              <button className="modal-close" onClick={() => setShowInviteModal(false)}>✕</button>
+            </div>
+
+            <form onSubmit={handleSendInvite} className="invite-form">
+              {inviteError && <div className="error-message">{inviteError}</div>}
+
+              <div className="form-section">
+                <h3>Player Information</h3>
+                
+                <div className="form-group">
+                  <label>Player Email *</label>
+                  <input
+                    type="email"
+                    value={inviteData.playerEmail}
+                    onChange={(e) => setInviteData({ ...inviteData, playerEmail: e.target.value })}
+                    required
+                    placeholder="player@email.com"
+                  />
+                </div>
+
+                <div className="form-row">
+                  <div className="form-group">
+                    <label>Jersey Number (Optional)</label>
+                    <input
+                      type="text"
+                      value={inviteData.jerseyNumber}
+                      onChange={(e) => setInviteData({ ...inviteData, jerseyNumber: e.target.value })}
+                      placeholder="##"
+                    />
+                  </div>
+
+                  <div className="form-group">
+                    <label>Position (Optional)</label>
+                    <input
+                      type="text"
+                      value={inviteData.position}
+                      onChange={(e) => setInviteData({ ...inviteData, position: e.target.value })}
+                      placeholder="e.g., Forward"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="form-section">
+                <h3>Parent/Guardian Information</h3>
+                
+                {inviteData.parentEmails.map((email, index) => (
+                  <div key={index} className="parent-email-row">
+                    <div className="form-group" style={{ flex: 1 }}>
+                      <label>Parent {index + 1} Email</label>
+                      <input
+                        type="email"
+                        value={email}
+                        onChange={(e) => updateParentEmail(index, e.target.value)}
+                        placeholder="parent@email.com"
+                      />
+                    </div>
+                    {inviteData.parentEmails.length > 1 && (
+                      <button
+                        type="button"
+                        className="remove-parent-btn"
+                        onClick={() => removeParentEmailField(index)}
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
+                ))}
+
+                <button
+                  type="button"
+                  className="add-parent-btn"
+                  onClick={addParentEmailField}
+                >
+                  + Add Another Parent
+                </button>
+              </div>
+
+              <div className="form-actions">
+                <button 
+                  type="button" 
+                  onClick={() => setShowInviteModal(false)}
+                  className="cancel-button"
+                  disabled={inviteLoading}
+                >
+                  Cancel
+                </button>
+                <button 
+                  type="submit" 
+                  className="submit-button"
+                  disabled={inviteLoading}
+                >
+                  {inviteLoading ? 'Sending...' : 'Send Invitations'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}
